@@ -32,6 +32,13 @@ struct ChapterTitleField: NSViewRepresentable {
     /// from elsewhere (an Undo, say); the keystrokes after it continue that
     /// edit, so the whole rename can be one undo step.
     let onEdit: (_ text: String, _ startsNewEdit: Bool) -> Void
+    /// Return or Tab: the title is done, move on into the chapter text.
+    var onFinish: () -> Void = {}
+    /// Take the keyboard, with the whole title selected so typing replaces
+    /// it. Used for a chapter just created with New Chapter.
+    var wantsFocus = false
+    /// Called once the field has taken the keyboard for `wantsFocus`.
+    var didTakeFocus: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -53,11 +60,27 @@ struct ChapterTitleField: NSViewRepresentable {
         field.stringValue = text
         field.delegate = context.coordinator
         field.setAccessibilityLabel("Chapter Title")
+        takeFocusIfWanted(field, context: context)
         return field
+    }
+
+    /// Deferred: on first creation the field isn't in a window yet, and the
+    /// editor below may still be loading.
+    private func takeFocusIfWanted(_ field: NSTextField, context: Context) {
+        guard wantsFocus, !context.coordinator.isTakingFocus else { return }
+        context.coordinator.isTakingFocus = true
+        let coordinator = context.coordinator
+        DispatchQueue.main.async {
+            coordinator.isTakingFocus = false
+            guard let window = field.window, window.makeFirstResponder(field) else { return }
+            field.currentEditor()?.selectAll(nil)
+            coordinator.parent.didTakeFocus()
+        }
     }
 
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
+        takeFocusIfWanted(field, context: context)
         // Also while the field is being edited: this is how an Undo of the
         // rename reaches the screen.
         guard field.stringValue != text else { return }
@@ -71,6 +94,8 @@ struct ChapterTitleField: NSViewRepresentable {
         var parent: ChapterTitleField
         /// What this visit to the field last wrote; nil before its first edit.
         private var lastWritten: String?
+        /// A deferred focus for `wantsFocus` is pending.
+        var isTakingFocus = false
 
         init(_ parent: ChapterTitleField) { self.parent = parent }
 
@@ -82,6 +107,23 @@ struct ChapterTitleField: NSViewRepresentable {
             let startsNewEdit = lastWritten == nil || parent.storedText() != lastWritten
             lastWritten = new
             parent.onEdit(new, startsNewEdit)
+        }
+
+        func control(
+            _ control: NSControl, textView: NSTextView, doCommandBy selector: Selector
+        ) -> Bool {
+            // A single-line field otherwise keeps focus on Return (and selects
+            // the whole title), and Tab goes to whatever SwiftUI's key-view
+            // loop finds next. Either way the author had to click into the
+            // text to start writing.
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)),
+                 #selector(NSResponder.insertTab(_:)):
+                parent.onFinish()
+                return true
+            default:
+                return false
+            }
         }
 
         func controlTextDidBeginEditing(_ notification: Notification) {

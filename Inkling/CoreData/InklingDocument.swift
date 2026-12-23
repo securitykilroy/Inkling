@@ -154,11 +154,18 @@ final class InklingDocument: NSPersistentDocument {
         else { throw CocoaError(.fileWriteUnknown) }
 
         let fileManager = FileManager.default
+        // Set aside among the crash-recovery copies, not in the temp folder.
+        // Between removing the original and finishing the migration this is
+        // the only copy of the project on disk; if the app dies there, the
+        // launch prompt finds it (it is an XML store like any safety copy)
+        // and offers it back, instead of it sitting unseen in a temp folder.
         // Inside the sandbox container, which needs no extra file access.
-        let backupDirectory = fileManager.temporaryDirectory
-            .appendingPathComponent("InklingConversion-\(UUID().uuidString)", isDirectory: true)
+        let backupDirectory = CrashRecovery.directory
         try fileManager.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
-        let backup = backupDirectory.appendingPathComponent(url.lastPathComponent)
+        let name = url.deletingPathExtension().lastPathComponent
+        let backup = backupDirectory.appendingPathComponent(
+            "\(name) (before conversion) \(UUID().uuidString.prefix(8)).inkling"
+        )
         try fileManager.copyItem(at: url, to: backup)
         coordinator.setURL(backup, for: legacy)
 
@@ -177,7 +184,7 @@ final class InklingDocument: NSPersistentDocument {
             do {
                 try fileManager.copyItem(at: backup, to: url)
                 coordinator.setURL(url, for: legacy)
-                try? fileManager.removeItem(at: backupDirectory)
+                try? fileManager.removeItem(at: backup)
             } catch {
                 // Keep the backup: it is now the only copy on disk, and the
                 // store still points at it, so the document stays intact and
@@ -187,7 +194,7 @@ final class InklingDocument: NSPersistentDocument {
             }
             throw error
         }
-        try? fileManager.removeItem(at: backupDirectory)
+        try? fileManager.removeItem(at: backup)
         // The SQLite file now holds everything the XML file did. If writing
         // the unsaved changes fails, they stay in memory and the next save
         // writes them in place, like any other SQLite save.

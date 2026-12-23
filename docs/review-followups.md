@@ -50,6 +50,11 @@ from reading the code and should be reproduced before it is fixed.
   editable. Reproduced in a test (`undoingNewChapterClosesItsEditor`) and confirmed in the
   running app.
 
+- **Legacy conversion keeps its backup where the launch prompt finds it**
+  (was item 11, 23 Dec). The XML original is set aside in
+  `CrashRecovery.directory`, not a temp folder, so a crash mid-conversion
+  is offered back at the next launch.
+
 ## Created by the fixes
 
 ### 4. Line endings are normalised on paste only
@@ -99,13 +104,6 @@ attachments at the drop/paste, or leave them unconverted.
 the move to SQLite removed from Save. Measure on a large illustrated project
 first. Options: a SQLite recovery store, or writing only chapters changed since
 the last snapshot.
-
-### 11. Legacy conversion leaves a window with no file at the original path
-`InklingDocument.convertLegacyStore` copies the XML file to a UUID-named folder
-in the temp directory, removes the original, then migrates. A crash in between
-leaves the only copy somewhere the author won't find. Put the copy in
-`CrashRecovery.directory` instead: it is already an XML store, so the launch
-prompt would offer it back.
 
 ### 12. Project find and replace skips sidebar text
 `ProjectSearch` searches chapter bodies only. Word counts include sidebar

@@ -351,6 +351,7 @@ final class PageTextView: NSTextView {
         isTrackingMouse = true
         defer { isTrackingMouse = false }
         super.mouseDown(with: event)
+        stack?.focusPageHoldingCaret()
     }
 
     /// Right-clicking an image offers its caption; anywhere else, the usual
@@ -921,6 +922,7 @@ final class PageStackView: NSView, NSTextStorageDelegate {
         // shorter) never reached the editor, and an image was neither floated
         // nor saved. Detach cleanly first, then reattach to the survivors.
         let delegate = pageDelegate
+        let wasFocused = window?.firstResponder === view
         for page in pageViews { page.delegate = nil }
         pageViews.removeLast()
         view.removeFromSuperview()
@@ -929,6 +931,11 @@ final class PageStackView: NSView, NSTextStorageDelegate {
             sharedLayoutManager.removeTextContainer(at: containerIndex)
         }
         for page in pageViews { page.delegate = delegate }
+        // A removed view that held focus leaves the window itself as first
+        // responder: no caret anywhere, and typing only beeps.
+        if wasFocused, let host = focusedPageView ?? pageViews.last {
+            window?.makeFirstResponder(host)
+        }
     }
 
     private func resizeToFitPages() {
@@ -1171,9 +1178,98 @@ final class PageStackView: NSView, NSTextStorageDelegate {
         return pageViews.filter { $0.frame.intersects(visible) }
     }
 
+    // MARK: - Focus
+
+    /// A click on the canvas around the paper (below a short chapter, beside
+    /// the page, in the gap between pages) puts the caret in the nearest text,
+    /// as a word processor does. Without this the click hit a view that takes
+    /// no focus, so focus stayed wherever it was, typically the chapter title,
+    /// and no caret appeared in the text.
+    override func mouseDown(with event: NSEvent) {
+        focusText(nearestTo: convert(event.locationInWindow, from: nil))
+    }
+
+    /// Places the caret at the text position nearest `point` (stack
+    /// coordinates) and gives its page focus.
+    func focusText(nearestTo point: NSPoint) {
+        guard !pageViews.isEmpty else { return }
+        if enteredSidebar != nil || selectedSidebar != nil {
+            exitSidebar()
+            selectedSidebar = nil
+            needsDisplay = true
+        }
+        clearImageSelection()
+        let page = nearestPageView(to: point)
+        let local = page.convert(point, from: self)
+        let origin = page.textContainerOrigin
+        let size = page.textContainer?.size ?? .zero
+        // Clamp into the text column so a point in the margin or off the
+        // paper maps to the line level with it.
+        let clamped = NSPoint(
+            x: min(max(local.x, origin.x), origin.x + size.width - 1),
+            y: min(max(local.y, origin.y), origin.y + max(0, size.height - 1))
+        )
+        let index = min(page.characterIndexForInsertion(at: clamped), storage.length)
+        // The end of a page's text is also the start of the next page's: keep
+        // it on this page (drawn at the end of its last line) when that's the
+        // page clicked beside, as NSTextView itself does.
+        let pageRange = characterRange(ofPage: page.pageIndex)
+        let onThisPage = pageRange.length > 0
+            && index >= pageRange.location && index <= NSMaxRange(pageRange)
+        let host = onThisPage ? page : (pageView(forCharacterIndex: index) ?? page)
+        window?.makeFirstResponder(host)
+        host.setSelectedRange(
+            NSRange(location: index, length: 0),
+            affinity: onThisPage && index == NSMaxRange(pageRange) ? .upstream : .downstream,
+            stillSelecting: false
+        )
+    }
+
+    /// The page whose paper is nearest `point`, vertically first.
+    private func nearestPageView(to point: NSPoint) -> PageTextView {
+        pageViews.min { a, b in
+            Self.distance(from: point, to: a.frame) < Self.distance(from: point, to: b.frame)
+        } ?? pageViews[0]
+    }
+
+    private static func distance(from point: NSPoint, to rect: NSRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dy * 10_000 + dx
+    }
+
+    /// The insertion point is drawn only by the page view that has focus, and
+    /// only inside that view's own page. A click on a page with no text (one
+    /// kept alive for a parked image or box) puts the caret at the end of the
+    /// chapter, on an earlier page: hand focus to that page so the caret shows.
+    func focusPageHoldingCaret() {
+        guard let window,
+              let current = window.firstResponder as? PageTextView,
+              current.pageStack === self
+        else { return }
+        // Only from a page with no text of its own. Anywhere else the caret
+        // is already drawn on the page clicked, including at the end of its
+        // last line, which is also the start of the next page.
+        guard characterRange(ofPage: current.pageIndex).length == 0 else { return }
+        let selection = current.selectedRange()
+        guard selection.length == 0,
+              let host = pageView(forCharacterIndex: selection.location),
+              host !== current
+        else { return }
+        window.makeFirstResponder(host)
+        host.setSelectedRange(selection)
+    }
+
     /// The page view whose container holds `characterIndex`.
     func pageView(forCharacterIndex characterIndex: Int) -> PageTextView? {
         guard sharedLayoutManager.numberOfGlyphs > 0 else { return pageViews.first }
+        // After a final newline the caret sits on the empty extra line, which
+        // can fall on the next page from the last character.
+        if characterIndex >= storage.length,
+           let container = sharedLayoutManager.extraLineFragmentTextContainer,
+           let page = pageViews.first(where: { $0.textContainer === container }) {
+            return page
+        }
         let clamped = min(max(0, characterIndex), max(0, storage.length - 1))
         let glyph = sharedLayoutManager.glyphIndexForCharacter(at: clamped)
         guard let container = sharedLayoutManager.textContainer(

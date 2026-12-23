@@ -26,6 +26,7 @@ struct ChapterDetailView: View {
     /// Reports the caret's character offset in the body as it moves, so the
     /// document can remember this chapter + caret for reopening.
     var onCaretChange: (Int) -> Void = { _ in }
+    @EnvironmentObject private var commands: ProjectCommands
     @StateObject private var controller = RichTextController()
     /// Drives the notes editor only for project search jumps into the notes.
     @StateObject private var notesController = RichTextController()
@@ -37,10 +38,15 @@ struct ChapterDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             ChapterTitleField(
-                text: chapter.title ?? "", storedText: { chapter.title ?? "" }
-            ) { title, startsNewEdit in
-                renameChapter(chapter, to: title, startingUndoStep: startsNewEdit)
-            }
+                text: chapter.title ?? "",
+                storedText: { chapter.title ?? "" },
+                onEdit: { title, startsNewEdit in
+                    renameChapter(chapter, to: title, startingUndoStep: startsNewEdit)
+                },
+                onFinish: { controller.focusText() },
+                wantsFocus: commands.chapterAwaitingTitle == chapter.objectID,
+                didTakeFocus: { commands.chapterAwaitingTitle = nil }
+            )
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
                 .padding(.bottom, 8)
@@ -126,7 +132,7 @@ struct ChapterDetailView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(.bar)
-            .help("Pages shown in the editor; every chapter begins on a new page.")
+            .tooltip("Pages shown in the editor; every chapter begins on a new page.")
         }
         .onAppear { applyPendingJump() }
         .onChange(of: chapter) { applyPendingJump() }

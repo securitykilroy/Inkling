@@ -176,6 +176,19 @@ final class RichTextController: ObservableObject {
 
     // MARK: - Navigation
 
+    /// Moves keyboard focus into the text, keeping its selection, and brings
+    /// the caret into view. Used when the chapter title is finished with
+    /// Return or Tab.
+    func focusText() {
+        guard let textView else { return }
+        if let stack = (textView as? PageTextView)?.pageStack {
+            stack.scroll(toCharacterRange: textView.selectedRange())
+            return
+        }
+        textView.window?.makeFirstResponder(textView)
+        textView.scrollRangeToVisible(textView.selectedRange())
+    }
+
     /// Scrolls the editor to a character range (used by the outline to jump to
     /// a heading, and by project-wide Find to jump to a match) and selects it,
     /// so the destination text is actually visible/highlighted rather than

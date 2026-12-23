@@ -38,20 +38,20 @@ struct FormatToolbar: View {
                 Image(systemName: "bold")
             }
             .keyboardShortcut("b", modifiers: .command)
-            .help("Bold (⌘B)")
+            .tooltip("Bold (⌘B)")
             .accessibilityLabel("Bold")
 
             Button { controller.toggleItalic() } label: {
                 Image(systemName: "italic")
             }
             .keyboardShortcut("i", modifiers: .command)
-            .help("Italic (⌘I)")
+            .tooltip("Italic (⌘I)")
             .accessibilityLabel("Italic")
 
             Button { controller.toggleBulletList() } label: {
                 Image(systemName: "list.bullet")
             }
-            .help("Bullet List")
+            .tooltip("Bullet List")
             .accessibilityLabel("Bullet List")
 
             Divider().frame(height: 16)
@@ -76,12 +76,12 @@ struct FormatToolbar: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("Wrap the selected paragraphs in a Note or Warning callout box")
+            .tooltip("Wrap the selected paragraphs in a Note or Warning callout box")
 
             Button { controller.insertSidebar() } label: {
                 Image(systemName: "sidebar.squares.right")
             }
-            .help("Insert a floating Sidebar the text wraps around")
+            .tooltip("Insert a floating Sidebar the text wraps around")
             .accessibilityLabel("Insert Sidebar")
 
             Divider().frame(height: 16)
@@ -89,7 +89,7 @@ struct FormatToolbar: View {
             Button { controller.chooseImage() } label: {
                 Image(systemName: "photo.badge.plus")
             }
-            .help("Insert Image")
+            .tooltip("Insert Image")
             .accessibilityLabel("Insert Image")
         }
         .buttonStyle(.borderless)

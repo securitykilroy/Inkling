@@ -33,7 +33,7 @@ struct ShelfView: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.borderless)
-                .help("Add a Shelf Entry")
+                .tooltip("Add a Shelf Entry")
                 .accessibilityLabel("Add Shelf Entry")
             }
             .padding(8)
@@ -160,7 +160,7 @@ private struct ShelfEntryRow: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .opacity(isHovering ? 1 : 0)
-            .help("Remove from Shelf")
+            .tooltip("Remove from Shelf")
             // Invisible until hovered, but VoiceOver still reaches it.
             .accessibilityLabel("Remove from Shelf")
         }

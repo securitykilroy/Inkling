@@ -15,6 +15,7 @@
 //
 
 import SwiftUI
+import CoreData
 import Combine
 
 @MainActor
@@ -35,6 +36,11 @@ final class ProjectCommands: ObservableObject {
     /// invocation registers as a change — even two in a row — letting the
     /// observing view insert and select a chapter once per command.
     @Published var newChapterRequests = 0
+
+    /// The chapter just added by New Chapter, whose title field should take
+    /// the keyboard (placeholder title selected) as soon as it shows. Cleared
+    /// once it has.
+    @Published var chapterAwaitingTitle: NSManagedObjectID?
 
     func presentSettings() { settingsPresented = true }
 

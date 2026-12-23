@@ -97,6 +97,17 @@ final class PagedEditorScrollView: NSScrollView {
         fitAndCenterPage()
     }
 
+    /// A click in the grey area outside the page canvas (beside it in a wide
+    /// window, or in the top and bottom insets) goes into the nearest text
+    /// rather than leaving focus where it was.
+    override func mouseDown(with event: NSEvent) {
+        guard let stack = documentView as? PageStackView else {
+            super.mouseDown(with: event)
+            return
+        }
+        stack.focusText(nearestTo: stack.convert(event.locationInWindow, from: nil))
+    }
+
     override func magnify(with event: NSEvent) {
         super.magnify(with: event)
         userMagnification = magnification

@@ -79,7 +79,7 @@ struct ChapterSidebar: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(.bar)
-            .help("Total pages across all chapters, matching the editor; each chapter starts a new page.")
+            .tooltip("Total pages across all chapters, matching the editor; each chapter starts a new page.")
         }
         .onDeleteCommand {
             if let selected = selection { delete([selected]) }
@@ -121,7 +121,11 @@ struct ChapterSidebar: View {
         // route through `commands`, so each has a single behavior: one sheet
         // presentation, and one insert-and-select path shared with the button.
         .onChange(of: commands.newChapterRequests) {
-            selection = viewModel.addChapter()
+            let chapter = viewModel.addChapter()
+            selection = chapter
+            // Start in the title: type to replace "Untitled Chapter", then
+            // Return to move on into the text.
+            commands.chapterAwaitingTitle = chapter.objectID
         }
         .sheet(isPresented: $commands.settingsPresented) {
             ProjectSettingsView(
