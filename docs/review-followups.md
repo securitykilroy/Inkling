@@ -55,6 +55,12 @@ from reading the code and should be reproduced before it is fixed.
   `CrashRecovery.directory`, not a temp folder, so a crash mid-conversion
   is offered back at the next launch.
 
+- **A selected image's index follows edits before it** (was in item 14,
+  23 Dec), and **image undo finds its image by identity** rather than by a
+  remembered character index.
+- **Find & Replace in Project refreshes its results** for edited chapters
+  after a pause in typing (`ProjectSearch.merging`).
+
 ## Created by the fixes
 
 ### 4. Line endings are normalised on paste only
@@ -116,12 +122,6 @@ loads a chapter; that size is saved only on the next edit. `ManuscriptPrintView`
 uses the stored size. Affects imported chapters printed before being edited.
 
 ### 14. Smaller, from reading only
-- `selectedImageLocation` is a character index that isn't updated when text
-  before the image changes; the deletion exemption in
-  `containsProtectedFloatingImage` keys off it.
-- Image undo actions (move, resize, caption) capture a character index. Safe
-  while undo is strictly last-in-first-out; worth a test with text edits
-  interleaved.
 - A positioned image or sidebar with a very high stored page index creates
   that many page views (bounded at 5,000).
 - A sidebar with no stored position is laid out in the editor but skipped by

@@ -84,6 +84,30 @@ struct ProjectSearchResult {
 }
 
 enum ProjectSearch {
+
+    /// `old` with every match from the chapters in `refreshed` replaced by
+    /// `fresh` (that chapter's matches searched again), and matches from
+    /// chapters no longer in `order` dropped. Chapters stay in `order`;
+    /// matches within a chapter keep the order they were found in.
+    ///
+    /// The Find panel uses this to keep its list true while the author edits:
+    /// a list searched once and never updated jumped to stale offsets.
+    static func merging(
+        _ old: [SearchMatch],
+        refreshing refreshed: Set<UUID>,
+        with fresh: [SearchMatch],
+        order: [UUID]
+    ) -> [SearchMatch] {
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        let kept = old.filter { !refreshed.contains($0.chapterID) && rank[$0.chapterID] != nil }
+        let combined = (kept + fresh.filter { rank[$0.chapterID] != nil }).enumerated()
+        return combined
+            .sorted { a, b in
+                let ra = rank[a.element.chapterID]!, rb = rank[b.element.chapterID]!
+                return ra != rb ? ra < rb : a.offset < b.offset
+            }
+            .map(\.element)
+    }
     /// Characters of context shown on each side of a match in its snippet.
     static let snippetContextLength = 40
 

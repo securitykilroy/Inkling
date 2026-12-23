@@ -604,6 +604,9 @@ final class PageStackView: NSView, NSTextStorageDelegate {
 
     private(set) var pageViews: [PageTextView] = []
 
+    /// The chapter's formatting engine, for the Format menu.
+    weak var formatController: RichTextController?
+
     /// Reports a changed page count, for the editor footer.
     var pageCountDidChange: ((Int) -> Void)?
 
@@ -693,6 +696,9 @@ final class PageStackView: NSView, NSTextStorageDelegate {
         // run-loop pass, and neither writes back to the storage, so the extra
         // `.editedAttributes` callbacks (attribute fixing runs after every
         // character edit) can't feed back into another rebuild.
+        if editedMask.contains(.editedCharacters) {
+            followSelectedImage(throughEditAt: editedRange, changeInLength: delta)
+        }
         guard editedMask.contains(.editedCharacters)
                 || editedMask.contains(.editedAttributes),
               !isApplyingImageGeometry
@@ -701,6 +707,33 @@ final class PageStackView: NSView, NSTextStorageDelegate {
             scheduleFloatingRebuild()
         } else {
             schedulePagination()
+        }
+    }
+
+    /// Keeps `selectedImageLocation` on its image when text before it changes
+    /// (an Undo while the image is selected, say). Left behind, the index
+    /// pointed at some other character, and the deletion exemption for a
+    /// deliberately selected image keys off it. If the image itself was
+    /// replaced by text, there is nothing selected any more.
+    private func followSelectedImage(throughEditAt editedRange: NSRange, changeInLength delta: Int) {
+        guard let location = selectedImageLocation else { return }
+        // `editedRange` is the post-edit range; the text it replaced ended at
+        // `NSMaxRange(editedRange) - delta` in the old string.
+        let oldEnd = NSMaxRange(editedRange) - delta
+        var moved: Int?
+        if location >= oldEnd {
+            moved = location + delta
+        } else {
+            // Before the edit, or inside it: a resize rewrites the image's own
+            // character in place, so an image still there is the same one.
+            moved = location
+        }
+        if let moved, moved >= 0, moved < storage.length,
+           storage.attribute(.attachment, at: moved, effectiveRange: nil) is FloatingImageAttachment {
+            selectedImageLocation = moved
+        } else {
+            selectedImageLocation = nil
+            pageViews.forEach { $0.needsDisplay = true }
         }
     }
 
@@ -1874,6 +1907,7 @@ extension PageStackView {
         attachment.position = newPosition
         attachment.importedPlacementHint = newHint
         undoManager?.registerUndo(withTarget: self) { stack in
+            guard let location = stack.location(of: attachment) else { return }
             stack.setImagePlacement(
                 oldPosition,
                 importedPlacementHint: oldHint,
@@ -1898,6 +1932,7 @@ extension PageStackView {
         attachment.position = position
         attachment.importedPlacementHint = importedPlacementHint
         undoManager?.registerUndo(withTarget: self) { stack in
+            guard let location = stack.location(of: attachment) else { return }
             stack.setImagePlacement(
                 previousPosition,
                 importedPlacementHint: previousHint,
@@ -1939,6 +1974,7 @@ extension PageStackView {
         normalizePosition(of: attachment, at: location)
         let actionName = new == nil ? "Remove Caption" : "Edit Caption"
         undoManager?.registerUndo(withTarget: self) { stack in
+            guard let location = stack.location(of: attachment) else { return }
             stack.restoreCaption(old, position: oldPosition, ofImageAt: location, actionName: actionName)
         }
         undoManager?.setActionName(actionName)
@@ -1963,6 +1999,7 @@ extension PageStackView {
         attachment.caption = caption
         attachment.position = position
         undoManager?.registerUndo(withTarget: self) { stack in
+            guard let location = stack.location(of: attachment) else { return }
             stack.restoreCaption(
                 currentCaption, position: currentPosition, ofImageAt: location, actionName: actionName
             )
@@ -2090,6 +2127,7 @@ extension PageStackView {
         attachment.position = new
         attachment.importedPlacementHint = newHint
         undoManager?.registerUndo(withTarget: self) { stack in
+            guard let location = stack.location(of: attachment) else { return }
             stack.setFloatingPosition(
                 old,
                 importedPlacementHint: oldHint,
@@ -2389,13 +2427,14 @@ extension PageStackView {
         let newSize = attachment.displaySize
         let newPosition = attachment.position
         undoManager?.registerUndo(withTarget: self) { stack in
+            guard let location = stack.location(of: attachment) else { return }
             stack.resizeImage(
                 to: session.originalSize,
                 position: session.originalPosition,
                 importedPlacementHint: session.originalImportedPlacementHint,
                 from: newSize,
                 previousPosition: newPosition,
-                at: session.location
+                at: location
             )
         }
         undoManager?.setActionName("Resize Image")
@@ -2412,7 +2451,8 @@ extension PageStackView {
         previousPosition: FloatingImagePosition?,
         at location: Int
     ) {
-        let currentHint = floatingAttachment(at: location)?.importedPlacementHint
+        guard let attachment = floatingAttachment(at: location) else { return }
+        let currentHint = attachment.importedPlacementHint
         setImageGeometry(
             size: size,
             position: position,
@@ -2420,6 +2460,7 @@ extension PageStackView {
             at: location
         )
         undoManager?.registerUndo(withTarget: self) { stack in
+            guard let location = stack.location(of: attachment) else { return }
             stack.resizeImage(
                 to: previous,
                 position: previousPosition,
@@ -3080,5 +3121,66 @@ extension PageStackView {
             return image.size
         }
         return .zero
+    }
+}
+
+// MARK: - Format menu
+//
+// Format ▸ … items have nil targets, so they reach the first PageStackView up
+// the responder chain from the focused page or sidebar box. Each forwards to
+// the chapter's `RichTextController`, the same code the format toolbar runs,
+// which already knows whether a box is entered.
+
+extension PageStackView: NSMenuItemValidation {
+
+    @objc func applyTextStyle(_ sender: Any?) {
+        guard let index = (sender as? NSMenuItem)?.tag,
+              TextStyle.allCases.indices.contains(index) else { return }
+        formatController?.applyStyle(TextStyle.allCases[index])
+    }
+
+    @objc func toggleBoldface(_ sender: Any?) { formatController?.toggleBold() }
+    @objc func toggleItalics(_ sender: Any?) { formatController?.toggleItalic() }
+    @objc func toggleBulletList(_ sender: Any?) { formatController?.toggleBulletList() }
+
+    @objc func applyCalloutKind(_ sender: Any?) {
+        guard let index = (sender as? NSMenuItem)?.tag,
+              CalloutKind.allCases.indices.contains(index) else { return }
+        formatController?.applyCallout(CalloutKind.allCases[index])
+    }
+
+    @objc func removeCalloutBox(_ sender: Any?) { formatController?.removeCallout() }
+    @objc func insertSidebarBox(_ sender: Any?) { formatController?.insertSidebar() }
+    @objc func insertImageFromFile(_ sender: Any?) { formatController?.chooseImage() }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let formatting: Set<Selector> = [
+            #selector(applyTextStyle(_:)), #selector(toggleBoldface(_:)),
+            #selector(toggleItalics(_:)), #selector(toggleBulletList(_:)),
+            #selector(applyCalloutKind(_:)), #selector(removeCalloutBox(_:)),
+            #selector(insertSidebarBox(_:)), #selector(insertImageFromFile(_:)),
+        ]
+        guard let action = item.action, formatting.contains(action) else { return true }
+        guard isContentEditable, let controller = formatController else { return false }
+        // Paragraph-level commands can't reach inside a sidebar box.
+        let insideBox = enteredSidebarTextView != nil
+        switch action {
+        case #selector(applyTextStyle(_:)):
+            let index = item.tag
+            item.state = TextStyle.allCases.indices.contains(index)
+                && controller.currentStyle == TextStyle.allCases[index] ? .on : .off
+            return !insideBox
+        case #selector(applyCalloutKind(_:)):
+            let index = item.tag
+            item.state = CalloutKind.allCases.indices.contains(index)
+                && controller.currentCallout == CalloutKind.allCases[index] ? .on : .off
+            return !insideBox
+        case #selector(removeCalloutBox(_:)):
+            return !insideBox && controller.currentCallout != nil
+        case #selector(insertSidebarBox(_:)), #selector(insertImageFromFile(_:)):
+            return !insideBox
+        default:
+            return true
+        }
     }
 }

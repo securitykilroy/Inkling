@@ -34,7 +34,12 @@ struct ProjectFindReplaceView: View {
     @State private var query = ""
     @State private var replacement = ""
     @State private var caseSensitive = true
+    @Environment(\.managedObjectContext) private var managedObjectContext
     @State private var searchResult: ProjectSearchResult?
+    /// Chapters edited since the results were last brought up to date.
+    @State private var staleChapterIDs: Set<UUID> = []
+    /// Bumped on each edit, so the refresh waits for a pause in typing.
+    @State private var editCount = 0
 
     var body: some View {
         let currentResult = searchResult.flatMap {
@@ -128,6 +133,17 @@ struct ProjectFindReplaceView: View {
         // The editor keeps the keyboard while the inspector animates in, so
         // focusing in `onAppear` alone was lost and typing went into the
         // chapter. Ask again once the panel is up, and on every request.
+        .onReceive(NotificationCenter.default.publisher(
+            for: .NSManagedObjectContextObjectsDidChange, object: managedObjectContext
+        )) { note in
+            noteEditedChapters(note)
+        }
+        .task(id: editCount) {
+            guard editCount > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            refreshEditedChapters()
+        }
         .task(id: commands.findFocusRequests) {
             try? await Task.sleep(for: .milliseconds(150))
             findFieldFocused = true
@@ -140,6 +156,42 @@ struct ProjectFindReplaceView: View {
             caseSensitive: caseSensitive,
             matches: ProjectSearch.findMatches(
                 in: searchableChapters(), query: query, caseSensitive: caseSensitive
+            )
+        )
+    }
+
+    /// Records which chapters an edit touched, while there are results to keep
+    /// current.
+    private func noteEditedChapters(_ note: Notification) {
+        guard searchResult != nil else { return }
+        let keys = [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey, NSRefreshedObjectsKey]
+        var ids = Set<UUID>()
+        for key in keys {
+            for object in note.userInfo?[key] as? Set<NSManagedObject> ?? [] {
+                if let chapter = object as? Chapter, let id = chapter.id { ids.insert(id) }
+            }
+        }
+        guard !ids.isEmpty else { return }
+        staleChapterIDs.formUnion(ids)
+        editCount += 1
+    }
+
+    /// Searches the edited chapters again, leaving the rest of the list alone,
+    /// so a jump lands on the match as it is now.
+    private func refreshEditedChapters() {
+        guard let result = searchResult, !staleChapterIDs.isEmpty else { return }
+        let ids = staleChapterIDs
+        staleChapterIDs = []
+        let all = searchableChapters()
+        let fresh = ProjectSearch.findMatches(
+            in: all.filter { ids.contains($0.id) },
+            query: result.query, caseSensitive: result.caseSensitive
+        )
+        searchResult = ProjectSearchResult(
+            query: result.query,
+            caseSensitive: result.caseSensitive,
+            matches: ProjectSearch.merging(
+                result.matches, refreshing: ids, with: fresh, order: all.map(\.id)
             )
         )
     }

@@ -114,3 +114,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 }
+
+// MARK: - View menu toggles
+//
+// The side panel and typewriter scrolling are app-wide preferences kept in
+// UserDefaults under the keys the views read with `@AppStorage`, which picks
+// a change up in every open window. Handled here, at the end of the responder
+// chain, so the items work whatever has focus.
+
+extension AppDelegate: NSMenuItemValidation {
+    static let showSidePanelKey = "showSidePanel"
+    static let typewriterScrollingKey = "typewriterScrolling"
+
+    /// The `@AppStorage` default for both is on, and an unset key reads as
+    /// false through `bool(forKey:)`.
+    private static func flag(_ key: String) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+
+    @objc func toggleNotesPanel(_ sender: Any?) {
+        UserDefaults.standard.set(!Self.flag(Self.showSidePanelKey), forKey: Self.showSidePanelKey)
+    }
+
+    @objc func toggleTypewriterScrolling(_ sender: Any?) {
+        UserDefaults.standard.set(
+            !Self.flag(Self.typewriterScrollingKey), forKey: Self.typewriterScrollingKey
+        )
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleNotesPanel(_:)):
+            item.title = Self.flag(Self.showSidePanelKey)
+                ? "Hide Notes & Shelf Panel" : "Show Notes & Shelf Panel"
+            return NSApp.mainWindow?.windowController?.document is InklingDocument
+        case #selector(toggleTypewriterScrolling(_:)):
+            item.state = Self.flag(Self.typewriterScrollingKey) ? .on : .off
+            return true
+        default:
+            return true
+        }
+    }
+}

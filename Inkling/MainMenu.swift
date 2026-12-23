@@ -17,6 +17,8 @@ enum MainMenu {
         mainMenu.addItem(makeAppMenu())
         mainMenu.addItem(makeFileMenu())
         mainMenu.addItem(makeEditMenu())
+        mainMenu.addItem(makeFormatMenu())
+        mainMenu.addItem(makeViewMenu())
         mainMenu.addItem(makeWindowMenu())
         return mainMenu
     }
@@ -162,6 +164,64 @@ enum MainMenu {
             // Inkling's cross-chapter search, distinct from the per-editor find
             // bar above. Routes to InklingDocument through the responder chain.
             item("Find & Replace in Project…", "showFindReplace:", "f", modifiers: [.command, .shift]),
+        ])
+    }
+
+    // MARK: - Format menu
+
+    /// Formatting for the chapter text. The actions are handled by
+    /// `PageStackView`, which is on the responder chain whenever the caret
+    /// is in a chapter (a sidebar box included), so they're disabled while
+    /// typing in the title, the notes or the Shelf. These are the only owners
+    /// of the shortcuts: a SwiftUI `.keyboardShortcut` on the same key would
+    /// register it a second time.
+    private static func makeFormatMenu() -> NSMenuItem {
+        let styles = TextStyle.allCases.enumerated().map { index, style in
+            let styleItem = item(style.label, "applyTextStyle:", style.shortcutKey)
+            styleItem.tag = index
+            return styleItem
+        }
+        let callouts = CalloutKind.allCases.enumerated().map { index, kind in
+            let calloutItem = item(kind.menuLabel, "applyCalloutKind:")
+            calloutItem.tag = index
+            return calloutItem
+        }
+        return submenu("Format", [
+            submenu("Style", styles),
+            .separator(),
+            item("Bold", "toggleBoldface:", "b"),
+            item("Italic", "toggleItalics:", "i"),
+            item("Bullet List", "toggleBulletList:"),
+            .separator(),
+            submenu("Callout", callouts + [.separator(), item("Remove Callout", "removeCalloutBox:")]),
+            item("Insert Sidebar", "insertSidebarBox:"),
+            item("Insert Image…", "insertImageFromFile:"),
+        ])
+    }
+
+    // MARK: - View menu
+
+    private static func makeViewMenu() -> NSMenuItem {
+        let actualSize = item("Actual Size", "actualSize:", "0")
+        // ⌘0 is the Body style.
+        actualSize.keyEquivalentModifierMask = [.command, .option]
+        let sidebar = item("Hide Sidebar", "toggleSidebar:", "s")
+        sidebar.keyEquivalentModifierMask = [.command, .control]
+        let panel = item("Hide Notes & Shelf Panel", "toggleNotesPanel:", "n")
+        panel.keyEquivalentModifierMask = [.command, .option]
+        let fullScreen = item("Enter Full Screen", "toggleFullScreen:", "f")
+        fullScreen.keyEquivalentModifierMask = [.command, .control]
+        return submenu("View", [
+            item("Zoom In", "zoomIn:", "+"),
+            item("Zoom Out", "zoomOut:", "-"),
+            actualSize,
+            item("Zoom to Fit", "zoomToFit:"),
+            .separator(),
+            sidebar,
+            panel,
+            item("Typewriter Scrolling", "toggleTypewriterScrolling:"),
+            .separator(),
+            fullScreen,
         ])
     }
 

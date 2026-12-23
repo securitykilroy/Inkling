@@ -37,6 +37,16 @@ enum TextStyle: String, CaseIterable, Identifiable {
 
     var isBold: Bool { self != .body }
 
+    /// The Format ▸ Style shortcut: ⌘1–⌘3 for the headings, ⌘0 for body.
+    var shortcutKey: String {
+        switch self {
+        case .title: return "1"
+        case .heading: return "2"
+        case .subheading: return "3"
+        case .body: return "0"
+        }
+    }
+
     var font: NSFont {
         isBold ? .boldSystemFont(ofSize: pointSize) : .systemFont(ofSize: pointSize)
     }

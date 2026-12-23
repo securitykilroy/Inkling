@@ -37,14 +37,12 @@ struct FormatToolbar: View {
             Button { controller.toggleBold() } label: {
                 Image(systemName: "bold")
             }
-            .keyboardShortcut("b", modifiers: .command)
             .tooltip("Bold (⌘B)")
             .accessibilityLabel("Bold")
 
             Button { controller.toggleItalic() } label: {
                 Image(systemName: "italic")
             }
-            .keyboardShortcut("i", modifiers: .command)
             .tooltip("Italic (⌘I)")
             .accessibilityLabel("Italic")
 
@@ -94,7 +92,6 @@ struct FormatToolbar: View {
         }
         .buttonStyle(.borderless)
         .labelStyle(.titleAndIcon)
-        .background(styleShortcuts)
     }
 
     /// Reads the style at the caret and applies the one the user picks.
@@ -115,28 +112,5 @@ struct FormatToolbar: View {
             get: { controller.currentCallout },
             set: { if let kind = $0 { controller.applyCallout(kind) } }
         )
-    }
-
-    /// Keyboard shortcuts for the paragraph styles. These live in the regular
-    /// view hierarchy (not inside the Style menu) so SwiftUI actually registers
-    /// them as key equivalents — shortcuts on buttons nested in a Menu are not.
-    private var styleShortcuts: some View {
-        ZStack {
-            ForEach(TextStyle.allCases) { style in
-                Button("") { controller.applyStyle(style) }
-                    .keyboardShortcut(shortcutKey(for: style), modifiers: .command)
-            }
-        }
-        .opacity(0)
-        .accessibilityHidden(true)
-    }
-
-    private func shortcutKey(for style: TextStyle) -> KeyEquivalent {
-        switch style {
-        case .title: return "1"
-        case .heading: return "2"
-        case .subheading: return "3"
-        case .body: return "0"
-        }
     }
 }

@@ -144,6 +144,7 @@ struct RichTextEditor: NSViewRepresentable {
 
         context.coordinator.loadStack(data, documentID: documentID, into: stack)
         controller?.textView = stack.pageViews.first
+        stack.formatController = controller
         return scrollView
     }
 
@@ -151,6 +152,7 @@ struct RichTextEditor: NSViewRepresentable {
         if let stack = scrollView.documentView as? PageStackView {
             context.coordinator.parent = self
             stack.isTypewriterScrollingEnabled = isTypewriterScrollingEnabled
+            stack.formatController = controller
             context.coordinator.loadStackIfChanged(data, documentID: documentID, into: stack)
             context.coordinator.applyFontIfChanged(to: stack)
             return
