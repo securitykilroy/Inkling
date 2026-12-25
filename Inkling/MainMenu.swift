@@ -80,7 +80,10 @@ enum MainMenu {
         let exportWord = item("Export Word Chapters…", "exportWordChapters:", "e")
         exportWord.keyEquivalentModifierMask = [.command, .option]
 
-        // ⇧⌘N so ⌘N stays the standard "New" (new document/project) above it.
+        let newPictureBook = item("Picture Book", "newPictureBook:", "n")
+        newPictureBook.keyEquivalentModifierMask = [.command, .control]
+
+        // ⇧⌘N stays distinct from the two project creation commands.
         let newChapter = item("New Chapter", "newChapter:", "n")
         newChapter.keyEquivalentModifierMask = [.command, .shift]
 
@@ -89,7 +92,10 @@ enum MainMenu {
         // Revert To (the version browser) / Share, so we don't add those here —
         // doing so produced a duplicate, empty "Open Recent".
         return submenu("File", [
-            item("New", "newDocument:", "n"),
+            submenu("New", [
+                item("Manuscript", "newDocument:", "n"),
+                newPictureBook,
+            ]),
             newChapter,
             item("Open…", "openDocument:", "o"),
             .separator(),
@@ -186,6 +192,8 @@ enum MainMenu {
             calloutItem.tag = index
             return calloutItem
         }
+        let insertBox = item("Insert Sidebar", "insertSidebarBox:", "t")
+        insertBox.keyEquivalentModifierMask = [.command, .shift]
         return submenu("Format", [
             submenu("Style", styles),
             .separator(),
@@ -194,7 +202,7 @@ enum MainMenu {
             item("Bullet List", "toggleBulletList:"),
             .separator(),
             submenu("Callout", callouts + [.separator(), item("Remove Callout", "removeCalloutBox:")]),
-            item("Insert Sidebar", "insertSidebarBox:"),
+            insertBox,
             item("Insert Image…", "insertImageFromFile:"),
         ])
     }

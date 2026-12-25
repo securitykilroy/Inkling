@@ -621,7 +621,7 @@ enum WordDocumentExporter {
             .replacingOccurrences(of: "'", with: "&apos;")
     }
 
-    private static func isAllowedInXML(_ scalar: Unicode.Scalar) -> Bool {
+    nonisolated private static func isAllowedInXML(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
         case 0x9, 0xA, 0xD: true
         case 0x0..<0x20: false

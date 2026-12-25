@@ -92,9 +92,10 @@ final class InklingDocument: NSPersistentDocument {
         }
     }
 
+    @MainActor
     private func updateJournalAccess() {
         journalAccess?.invalidate()
-        journalAccess = fileURL.map(SQLiteJournalAccess.init(projectURL:))
+        journalAccess = fileURL.map { SQLiteJournalAccess(projectURL: $0) }
     }
 
     /// True while the open file is still a pre-SQLite XML store.
@@ -256,6 +257,13 @@ final class InklingDocument: NSPersistentDocument {
         recovery?.discard()
     }
 
+    /// Whether this macOS misplaces split-view scroll pockets unless the
+    /// window uses full-size content. See `makeWindowControllers`.
+    static var needsFullSizeContentForScrollPockets: Bool {
+        if #available(macOS 27, *) { return false }
+        return true
+    }
+
     override func makeWindowControllers() {
         guard let context = managedObjectContext else {
             assertionFailure("Document has no managed object context")
@@ -275,20 +283,29 @@ final class InklingDocument: NSPersistentDocument {
 
         let hosting = NSHostingController(rootView: rootView)
         let window = NSWindow(contentViewController: hosting)
-        // The sidebar's `.toolbar` gives this window a toolbar, and macOS 26
-        // then parks a 52pt-tall scroll pocket (a blur that scrolling content
-        // is meant to pass under) at the top of each split-view column. In a
-        // window without this style mask those pocket views land *inside* the
-        // content area and are ordered above the detail column, so they blur
-        // the top of it — which is where the chapter title sits, rendering it
-        // as an illegible smear. Full-size content is what SwiftUI's own
-        // windows use: it puts the pockets behind the real title bar, where
-        // they belong.
-        window.styleMask.insert(.fullSizeContentView)
-        // Matches the comfortable working size chosen while testing. With
-        // full-size content the title bar overlays the content view, so this
-        // is the complete window size rather than the area below the bar.
-        window.setContentSize(NSSize(width: 984, height: 967))
+        // macOS 26 only: the sidebar's `.toolbar` gives this window a toolbar,
+        // and macOS 26 then parks a 52pt-tall scroll pocket (a blur scrolling
+        // content passes under) at the top of each split-view column. Without
+        // full-size content those pockets land *inside* the content area,
+        // above the detail column, and smear the chapter title. Full-size
+        // content puts them behind the real title bar.
+        //
+        // macOS 27 no longer misplaces the pockets (checked on 27.3 in the
+        // real app: the title is sharp without this), and full-size content
+        // has a cost there: the editor's scroll view then registers with the
+        // title bar's separator tracking, the AppKit path of a launch crash
+        // (EXC_BAD_ACCESS under -[NSWindow registerScrollViewSeparatorTrackingAdapter:],
+        // 23 Dec 2026). So the style is applied only where it is needed.
+        //
+        // With full-size content the title bar overlays the content view, so
+        // the content size is the whole window; without it, the area below
+        // the bar. Both give the same 984×967 window.
+        if Self.needsFullSizeContentForScrollPockets {
+            window.styleMask.insert(.fullSizeContentView)
+            window.setContentSize(NSSize(width: 984, height: 967))
+        } else {
+            window.setContentSize(NSSize(width: 984, height: 915))
+        }
         window.minSize = NSSize(width: 760, height: 480)
         window.title = displayName
 
@@ -328,6 +345,13 @@ final class InklingDocument: NSPersistentDocument {
     /// the menu and the toolbar button behave identically.
     @objc func newChapter(_ sender: Any?) {
         projectCommands.requestNewChapter()
+    }
+
+    /// Keep the shortcut available when focus is in the picture book's page list.
+    @objc func insertSidebarBox(_ sender: Any?) {
+        guard let stack = chapterEditorPage?.pageStack,
+              stack.isPictureBookCanvas, stack.isContentEditable else { return }
+        stack.insertSidebarBox(sender)
     }
 
     // MARK: - Find from anywhere in the project window
@@ -429,6 +453,23 @@ final class InklingDocument: NSPersistentDocument {
             }
             return true
         }
+        if item.action == #selector(insertSidebarBox(_:)) {
+            (item as? NSMenuItem)?.title = isPictureBook ? "Insert Text Box" : "Insert Sidebar"
+            guard let stack = chapterEditorPage?.pageStack else { return false }
+            return stack.isPictureBookCanvas && stack.isContentEditable
+        }
+        if item.action == #selector(newChapter(_:)) {
+            (item as? NSMenuItem)?.title = isPictureBook ? "Insert Page Break" : "New Chapter"
+            return true
+        }
+        if item.action == #selector(printChapter(_:)) {
+            (item as? NSMenuItem)?.title = isPictureBook ? "Print Page…" : "Print Chapter…"
+            return currentChapterID != nil
+        }
+        if item.action == #selector(importWordChapters(_:)) || item.action == #selector(exportWordChapters(_:))
+            || item.action == #selector(exportPlainTextChapters(_:)) {
+            return !isPictureBook
+        }
         if item.action == #selector(performTextFinderAction(_:)) {
             return chapterEditorPage?.validateUserInterfaceItem(item) ?? false
         }
@@ -493,12 +534,18 @@ final class InklingDocument: NSPersistentDocument {
         return (try? context.fetch(request)) ?? []
     }
 
+    private var storedProject: Project? {
+        try? managedObjectContext?.fetch(Project.fetchRequest()).first
+    }
+
+    private var isPictureBook: Bool { storedProject?.kind == .pictureBook }
+    private var pageNumberPosition: PageNumberPosition { storedProject?.pageNumberPosition ?? .bottomCenter }
+
     /// The book title for running heads and the title page: the project's title
     /// if the user set one, otherwise the document's file name.
     private func bookTitle() -> String {
-        let project = try? managedObjectContext?.fetch(Project.fetchRequest()).first
-        return ProjectMetadata.effectiveTitle(
-            stored: (project ?? nil)?.title,
+        ProjectMetadata.effectiveTitle(
+            stored: storedProject?.title,
             documentName: displayName
         )
     }
@@ -506,24 +553,21 @@ final class InklingDocument: NSPersistentDocument {
     /// The subtitle for the title page, or "" when the user hasn't set one (in
     /// which case the title page simply omits it).
     private func subtitle() -> String {
-        let project = try? managedObjectContext?.fetch(Project.fetchRequest()).first
-        return ProjectMetadata.effectiveSubtitle(stored: (project ?? nil)?.subtitle)
+        ProjectMetadata.effectiveSubtitle(stored: storedProject?.subtitle)
     }
 
     /// The author for the title page: the project's author if set, otherwise the
     /// macOS account name.
     private func author() -> String {
-        let project = try? managedObjectContext?.fetch(Project.fetchRequest()).first
-        return ProjectMetadata.effectiveAuthor(stored: (project ?? nil)?.author)
+        ProjectMetadata.effectiveAuthor(stored: storedProject?.author)
     }
 
     /// Chapters to print for the whole project, in order, with empty chapters
     /// skipped so they don't produce blank pages. Falls back to a single
     /// placeholder page if there is nothing to print at all.
     private func printableProjectChapters() throws -> [PrintableChapter] {
-        let chapters = orderedChapters()
-            .map { PrintableChapter(title: $0.title, bodyData: $0.bodyData) }
-            .filter(\.hasContent)
+        let all = orderedChapters().map { PrintableChapter(title: $0.title, bodyData: $0.bodyData) }
+        let chapters = isPictureBook ? all : all.filter(\.hasContent)
         try PrintableChapter.validateReadable(chapters)
         return chapters.isEmpty
             ? [PrintableChapter(title: displayName, bodyData: nil)]
@@ -539,13 +583,20 @@ final class InklingDocument: NSPersistentDocument {
         let info = printInfo.copy() as! NSPrintInfo
         info.dictionary().addEntries(from: printSettings)
 
+        let chapters = try printableProjectChapters()
+        if isPictureBook {
+            return try ManuscriptPrinter.pictureBookPrintOperation(
+                pages: chapters, jobTitle: displayName, printInfo: info, pageNumberPosition: pageNumberPosition
+            )
+        }
         return ManuscriptPrinter.printOperation(
-            chapters: try printableProjectChapters(),
+            chapters: chapters,
             jobTitle: displayName,
             bookTitle: bookTitle(),
             subtitle: subtitle(),
             author: author(),
             includeTitlePage: true,
+            pageNumberPosition: pageNumberPosition,
             printInfo: info
         )
     }
@@ -572,7 +623,8 @@ final class InklingDocument: NSPersistentDocument {
         do {
             try runPrint(
                 chapters: [PrintableChapter(title: chapter.title, bodyData: chapter.bodyData)],
-                jobTitle: chapter.title ?? displayName
+                jobTitle: isPictureBook ? displayName : chapter.title ?? displayName,
+                firstPageNumber: (orderedChapters().firstIndex(of: chapter) ?? 0) + 1
             )
         } catch {
             presentError(error)
@@ -598,8 +650,14 @@ final class InklingDocument: NSPersistentDocument {
     // MARK: - Plain text export
 
     @objc func exportProjectAsPlainText(_ sender: Any?) {
-        let chapters = orderedChapters().map {
-            PrintableChapter(title: $0.title, bodyData: $0.bodyData)
+        // A picture book's pages have no titles; head each with its number,
+        // as the page list and Find do, rather than "Untitled Chapter".
+        let isPictureBook = isPictureBook
+        let chapters = orderedChapters().enumerated().map { index, chapter in
+            PrintableChapter(
+                title: isPictureBook ? "Page \(index + 1)" : chapter.title,
+                bodyData: chapter.bodyData
+            )
         }
         let text: String
         do {
@@ -638,7 +696,7 @@ final class InklingDocument: NSPersistentDocument {
     }
 
     /// One `.txt` file per chapter, into a folder the author picks.
-    @objc func exportPlainTextChapters(_ sender: Any?) {
+    @MainActor @objc func exportPlainTextChapters(_ sender: Any?) {
         exportChapterFiles(
             message: "Choose a folder for the plain text chapter files.",
             kind: "plain text",
@@ -648,7 +706,7 @@ final class InklingDocument: NSPersistentDocument {
 
     // MARK: - Word export
 
-    @objc func exportWordChapters(_ sender: Any?) {
+    @MainActor @objc func exportWordChapters(_ sender: Any?) {
         exportChapterFiles(
             message: "Choose a folder for the Word chapter documents.",
             kind: "Word",
@@ -658,10 +716,11 @@ final class InklingDocument: NSPersistentDocument {
 
     /// Shared by the two per-chapter exports: check every chapter is readable,
     /// ask for a folder, write one file per chapter with content, say how many.
+    @MainActor
     private func exportChapterFiles(
         message: String,
         kind: String,
-        export: @escaping ([PrintableChapter], URL) throws -> [URL]
+        export: @escaping @MainActor ([PrintableChapter], URL) throws -> [URL]
     ) {
         let chapters = orderedChapters().map {
             PrintableChapter(title: $0.title, bodyData: $0.bodyData)
@@ -812,18 +871,28 @@ final class InklingDocument: NSPersistentDocument {
     private func runPrint(
         chapters: [PrintableChapter],
         jobTitle: String,
-        includeTitlePage: Bool = false
+        includeTitlePage: Bool = false,
+        firstPageNumber: Int = 1
     ) throws {
-        try PrintableChapter.validateReadable(chapters)
-        let operation = ManuscriptPrinter.printOperation(
-            chapters: chapters,
-            jobTitle: jobTitle,
-            bookTitle: bookTitle(),
-            subtitle: subtitle(),
-            author: author(),
-            includeTitlePage: includeTitlePage,
-            printInfo: printInfo
-        )
+        let operation: NSPrintOperation
+        if isPictureBook {
+            operation = try ManuscriptPrinter.pictureBookPrintOperation(
+                pages: chapters, jobTitle: jobTitle, printInfo: printInfo,
+                firstPageNumber: firstPageNumber, pageNumberPosition: pageNumberPosition
+            )
+        } else {
+            try PrintableChapter.validateReadable(chapters)
+            operation = ManuscriptPrinter.printOperation(
+                chapters: chapters,
+                jobTitle: jobTitle,
+                bookTitle: bookTitle(),
+                subtitle: subtitle(),
+                author: author(),
+                includeTitlePage: includeTitlePage,
+                pageNumberPosition: pageNumberPosition,
+                printInfo: printInfo
+            )
+        }
         if let window = windowControllers.first?.window {
             operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
         } else {

@@ -238,10 +238,13 @@ struct ProjectFindReplaceView: View {
     }
 
     private func searchableChapters() -> [SearchableChapter] {
-        chapters.compactMap { chapter in
+        chapters.enumerated().compactMap { index, chapter in
             guard let id = chapter.id else { return nil }
             return SearchableChapter(
-                id: id, title: chapter.title ?? "Untitled Chapter",
+                id: id,
+                title: chapter.project?.kind == .pictureBook
+                    ? "Page \(index + 1)"
+                    : chapter.title ?? "Untitled Chapter",
                 bodyData: chapter.bodyData, notesData: chapter.notesData
             )
         }

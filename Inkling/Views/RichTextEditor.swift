@@ -28,6 +28,24 @@ final class ContinuousTextView: NSTextView {
 
     override var undoManager: UndoManager? { localUndoManager }
 
+    // Text arriving from outside (paste, drop, Services) loses what RTF can't
+    // store: see `PasteStyling.stripUnstorableCharacters`.
+    private var isDropping = false
+
+    override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        PasteStyling.receivingOutsideText(in: self, isDropping: isDropping) {
+            super.readSelection(from: pboard, type: type)
+        }
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isDropping = true
+        defer { isDropping = false }
+        guard super.performDragOperation(sender) else { return false }
+        PasteStyling.stripUnstorableCharacters(in: self)
+        return true
+    }
+
     static func makeScrollView() -> NSScrollView {
         let storage = NSTextStorage()
         let layoutManager = NSLayoutManager()
@@ -68,6 +86,7 @@ struct RichTextEditor: NSViewRepresentable {
     let documentID: NSManagedObjectID
     var controller: RichTextController? = nil
     var presentation: RichTextEditorPresentation = .continuous
+    var pageLayout: PagedEditorLayout = .letter
     /// Called with the editor's text on every edit (used for live stats).
     var onTextChange: ((NSAttributedString) -> Void)? = nil
     var onPageCountChange: ((Int) -> Void)? = nil
@@ -119,7 +138,7 @@ struct RichTextEditor: NSViewRepresentable {
     /// from the main path so the shipping editor is unaffected and this can be
     /// deleted wholesale if the rearchitecture is abandoned.
     private func makePerPageEditor(context: Context) -> NSScrollView {
-        let scrollView = PageStackView.makeScrollView()
+        let scrollView = PageStackView.makeScrollView(pageLayout: pageLayout)
         guard let stack = scrollView.documentView as? PageStackView else { return scrollView }
 
         let bodyFont = TextStyle.body.font(familyName: fontFamilyName)

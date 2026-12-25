@@ -31,10 +31,17 @@ struct ProjectSettingsView: View {
                 TextField("Title", text: titleBinding, prompt: Text(derivedTitle))
                 TextField("Subtitle", text: subtitleBinding, prompt: Text("Optional"))
                 TextField("Author", text: authorBinding, prompt: Text(derivedAuthor))
+                Picker("Printed Page Numbers", selection: pageNumberPositionBinding) {
+                    ForEach(PageNumberPosition.allCases, id: \.self) { position in
+                        Text(position.label).tag(position)
+                    }
+                }
             }
             .textFieldStyle(.roundedBorder)
 
-            Text("Used for the title page, running heads, and page numbers when you print or export to PDF. The subtitle is optional and appears only on the title page. Leave blank to use the placeholders shown.")
+            Text(project.kind == .pictureBook
+                 ? "Page numbers appear in the bottom margin when you print or save as PDF."
+                 : "Title and author appear on the printed title page. Page numbers begin after the title page and also appear when you save as PDF.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -138,6 +145,13 @@ struct ProjectSettingsView: View {
         Binding(
             get: { project.subtitle ?? "" },
             set: { assignIfChanged(project, \.subtitle, $0.isEmpty ? nil : $0) }
+        )
+    }
+
+    private var pageNumberPositionBinding: Binding<PageNumberPosition> {
+        Binding(
+            get: { project.pageNumberPosition },
+            set: { assignIfChanged(project, \.pageNumberPositionRawValue, $0 == .bottomCenter ? nil : $0.rawValue) }
         )
     }
 

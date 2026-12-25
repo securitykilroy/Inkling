@@ -26,6 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func newPictureBook(_ sender: Any?) {
+        documentController?.newPictureBook()
+    }
+
     // MARK: - Crash recovery
 
     /// Safety copies that survived to this launch mean Inkling last ended

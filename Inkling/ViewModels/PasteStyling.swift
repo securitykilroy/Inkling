@@ -20,7 +20,7 @@ enum PasteStyling {
     ///
     /// Shared with `SidebarContent`: text moved into a sidebar box is the same
     /// problem as text pasted into one, so both drop the same list.
-    static let sourceOnlyAttributes: [NSAttributedString.Key] = [
+    nonisolated static let sourceOnlyAttributes: [NSAttributedString.Key] = [
         .backgroundColor,
         .underlineStyle,
         .underlineColor,
@@ -85,23 +85,29 @@ enum PasteStyling {
         textView.didChangeText()
     }
 
-    /// Removes what an RTF round trip would drop from text just pasted into
-    /// `range` — the "\r" of a Windows line ending, and NUL — and returns the
-    /// range the paste occupies afterwards.
+    /// Removes what an RTF round trip would drop — the "\r" of a Windows line
+    /// ending, and NUL — from the whole of `textView`'s text, keeping the
+    /// selection on the same characters. Undoable, as part of the edit that
+    /// brought them in.
     ///
     /// `RichTextCodec.encode` strips these anyway, so nothing saved depends on
     /// this. It keeps the text on screen the same length as the text on disk,
     /// which is what offsets handed out by project-wide Find and the outline
-    /// are measured in.
-    @discardableResult
-    static func normalizeLineEndings(in textView: NSTextView, range: NSRange) -> NSRange {
-        guard let storage = textView.textStorage, range.length > 0 else { return range }
-        let bounded = NSIntersectionRange(range, NSRange(location: 0, length: storage.length))
-        guard bounded.length > 0 else { return range }
-
+    /// are measured in. Every editor runs it after text arrives from outside:
+    /// a paste, a drop or a Service (`receivingOutsideText`, and after a drop
+    /// in `performDragOperation`). Only paste did at first, so a drag from
+    /// another app or text pasted into the notes left offsets a character
+    /// off until the chapter was reopened.
+    static func stripUnstorableCharacters(in textView: NSTextView) {
+        guard let storage = textView.textStorage, textView.isEditable else { return }
         let string = storage.string as NSString
+        // Nearly always nothing to do; don't walk a long chapter for it.
+        guard string.range(of: "\r").location != NSNotFound
+                || string.range(of: "\u{0}").location != NSNotFound
+        else { return }
+
         var doomed: [Int] = []
-        for index in bounded.location..<NSMaxRange(bounded) {
+        for index in 0..<string.length {
             switch string.character(at: index) {
             case 0x0D where index + 1 < string.length && string.character(at: index + 1) == 0x0A:
                 doomed.append(index)
@@ -111,20 +117,40 @@ enum PasteStyling {
                 break
             }
         }
-        guard !doomed.isEmpty else { return bounded }
+        guard !doomed.isEmpty else { return }
 
+        var selection = textView.selectedRange()
         var removed = 0
+        storage.beginEditing()
         for index in doomed.reversed() {
             let target = NSRange(location: index, length: 1)
             guard textView.shouldChangeText(in: target, replacementString: "") else { continue }
             storage.replaceCharacters(in: target, with: "")
             removed += 1
+            if index < selection.location {
+                selection.location -= 1
+            } else if index < NSMaxRange(selection) {
+                selection.length -= 1
+            }
         }
-        guard removed > 0 else { return bounded }
+        storage.endEditing()
+        guard removed > 0 else { return }
         textView.didChangeText()
-        let result = NSRange(location: bounded.location, length: bounded.length - removed)
-        textView.setSelectedRange(NSRange(location: NSMaxRange(result), length: 0))
-        return result
+        textView.setSelectedRange(selection)
+    }
+
+    /// Runs `read` (a text view's own `readSelection`) and then strips what
+    /// the incoming text brought that can't be stored. A drop is left alone
+    /// here, mid-operation: moving text within a view inserts the copy and
+    /// then deletes the original by a range AppKit remembered, which removing
+    /// characters in between would shift onto the wrong text. Drops are
+    /// cleaned once `performDragOperation` has finished.
+    static func receivingOutsideText(
+        in textView: NSTextView, isDropping: Bool, _ read: () -> Bool
+    ) -> Bool {
+        let accepted = read()
+        if accepted, !isDropping { stripUnstorableCharacters(in: textView) }
+        return accepted
     }
 
     /// The range a paste just wrote, derived from where the caret sat before

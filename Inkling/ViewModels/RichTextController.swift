@@ -135,6 +135,9 @@ final class RichTextController: ObservableObject {
     // MARK: - Images
 
     func chooseImage() {
+        if let stack = (textView as? PageTextView)?.pageStack, stack.isPictureBookCanvas {
+            stack.exitSidebar()
+        }
         guard let textView = paragraphTarget else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
@@ -170,16 +173,21 @@ final class RichTextController: ObservableObject {
         filename: String? = nil
     ) {
         guard let textView = paragraphTarget else { return }
-        let maximumWidth = (textView as? PageTextView)?.pageStack?.pageLayout.contentWidth
-            ?? textView.textContainer?.containerSize.width
-            ?? image.size.width
+        let stack = (textView as? PageTextView)?.pageStack
+        let maximumWidth = if let stack, stack.isPictureBookCanvas {
+            stack.pageLayout.paperSize.width
+        } else {
+            stack?.pageLayout.contentWidth ?? textView.textContainer?.containerSize.width ?? image.size.width
+        }
         RichTextImageInserter.insert(
             image,
             sourceData: sourceData,
             contentType: contentType,
             filename: filename,
             into: textView,
-            at: textView.selectedRange(),
+            at: stack?.isPictureBookCanvas == true
+                ? NSRange(location: textView.textStorage?.length ?? 0, length: 0)
+                : textView.selectedRange(),
             maximumWidth: maximumWidth
         )
     }
@@ -231,6 +239,79 @@ final class RichTextController: ObservableObject {
         (textView as? PageTextView)?.pageStack?.revealImage(at: anchor)
     }
 
+    @Published private(set) var currentCanvasFont: NSFont?
+    @Published private(set) var currentCanvasColor: NSColor = .black
+
+    func refreshCanvasFormatting() {
+        let font = canvasTextTarget.flatMap { view -> NSFont? in
+            let range = view.selectedRange()
+            if range.length > 0,
+               let font = view.textStorage?.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont {
+                return font
+            }
+            return view.typingAttributes[.font] as? NSFont ?? bodyFont
+        }
+        if currentCanvasFont != font { currentCanvasFont = font }
+
+        let color = canvasTextTarget.flatMap { view -> NSColor? in
+            let range = view.selectedRange()
+            if range.length > 0,
+               let color = view.textStorage?.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor {
+                return color
+            }
+            return view.typingAttributes[.foregroundColor] as? NSColor
+        } ?? .black
+        if currentCanvasColor != color { currentCanvasColor = color }
+    }
+
+    private var canvasTextTarget: SidebarTextView? {
+        guard let view = enteredSidebar, view.isCanvasTextBox, view.isEditable else { return nil }
+        return view
+    }
+
+    func setCanvasFontFamily(_ family: String?) {
+        changeCanvasFont { $0.withFamily(family) }
+    }
+
+    func setCanvasFontSize(_ size: Double) {
+        guard size.isFinite, (1...512).contains(size) else { return }
+        changeCanvasFont { NSFontManager.shared.convert($0, toSize: size) }
+    }
+
+    func setCanvasTextColor(_ color: NSColor) {
+        guard let view = canvasTextTarget else { return }
+        let color = color.usingColorSpace(.sRGB) ?? color
+        let range = view.selectedRange()
+        if range.length == 0 {
+            view.typingAttributes[.foregroundColor] = color
+        } else if let storage = view.textStorage,
+                  NSMaxRange(range) <= storage.length,
+                  view.shouldChangeText(in: range, replacementString: nil) {
+            storage.addAttribute(.foregroundColor, value: color, range: range)
+            view.didChangeText()
+        }
+        refreshCanvasFormatting()
+    }
+
+    private func changeCanvasFont(_ transform: (NSFont) -> NSFont) {
+        guard let view = canvasTextTarget else { return }
+        let range = view.selectedRange()
+        if range.length == 0 {
+            let font = view.typingAttributes[.font] as? NSFont ?? bodyFont
+            view.typingAttributes[.font] = transform(font)
+        } else if let storage = view.textStorage,
+                  NSMaxRange(range) <= storage.length,
+                  view.shouldChangeText(in: range, replacementString: nil) {
+            storage.beginEditing()
+            storage.enumerateAttribute(.font, in: range) { value, run, _ in
+                storage.addAttribute(.font, value: transform(value as? NSFont ?? bodyFont), range: run)
+            }
+            storage.endEditing()
+            view.didChangeText()
+        }
+        refreshCanvasFormatting()
+    }
+
     // MARK: - Character formatting
 
     func toggleBold() { toggleSymbolicTrait(.bold) }
@@ -241,6 +322,7 @@ final class RichTextController: ObservableObject {
         let range = textView.selectedRange()
 
         // No selection: flip the trait for newly typed text.
+        defer { refreshCanvasFormatting() }
         if range.length == 0 {
             let current = (textView.typingAttributes[.font] as? NSFont) ?? bodyFont
             let isOn = current.fontDescriptor.symbolicTraits.contains(trait)
@@ -282,6 +364,7 @@ final class RichTextController: ObservableObject {
     /// fonts back to Word heading styles: bold size bands, else body. Called
     /// on every selection change and after applying a style.
     func selectionDidChange() {
+        refreshCanvasFormatting()
         guard let textView else {
             currentStyle = .body
             currentCallout = nil
@@ -316,7 +399,7 @@ final class RichTextController: ObservableObject {
     }
 
     func applyStyle(_ style: TextStyle) {
-        guard let textView = paragraphTarget, let storage = textView.textStorage else { return }
+        guard let textView = enteredSidebar.flatMap({ $0.isCanvasTextBox ? $0 : nil }) ?? paragraphTarget, let storage = textView.textStorage else { return }
         let paragraphRange = (textView.string as NSString).paragraphRange(for: textView.selectedRange())
         guard textView.shouldChangeText(in: paragraphRange, replacementString: nil) else { return }
 
@@ -409,7 +492,15 @@ final class RichTextController: ObservableObject {
 
     /// Inserts a floating margin sidebar at the caret and enters it for typing.
     func insertSidebar() {
-        (paragraphTarget as? PageTextView)?.pageStack?.insertSidebar()
+        if let stack = (textView as? PageTextView)?.pageStack, stack.isPictureBookCanvas {
+            stack.insertSidebar()
+        } else {
+            (paragraphTarget as? PageTextView)?.pageStack?.insertSidebar()
+        }
+    }
+
+    func moveCanvasLayer(forward: Bool) {
+        (textView as? PageTextView)?.pageStack?.moveCanvasLayer(forward: forward)
     }
 
     // MARK: - Bullet list

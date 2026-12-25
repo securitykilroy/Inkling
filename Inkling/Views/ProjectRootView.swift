@@ -63,9 +63,11 @@ struct ProjectRootView: View {
                 ChapterDetailView(chapter: chapter, project: viewModel.project, statistics: statistics, navigator: navigator, onCaretChange: onCaretChange)
             } else {
                 ContentUnavailableView(
-                    "No Chapter Selected",
+                    viewModel.project.kind == .pictureBook ? "No Page Selected" : "No Chapter Selected",
                     systemImage: "sidebar.left",
-                    description: Text("Select a chapter from the sidebar, or add one.")
+                    description: Text(viewModel.project.kind == .pictureBook
+                        ? "Select a page from the sidebar, or add one."
+                        : "Select a chapter from the sidebar, or add one.")
                 )
             }
         }

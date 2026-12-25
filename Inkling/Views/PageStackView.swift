@@ -53,14 +53,15 @@ extension PagedEditorLayout {
     }
 }
 
-/// Which corner of an image is being dragged to resize it. A near-copy of the
-/// handle enum that used to be nested privately inside `PagedTextView`, which
-/// has since been deleted.
+/// The image edge or corner the user grabs to resize it.
 enum PageResizeHandle: CaseIterable {
     case topLeft, topRight, bottomLeft, bottomRight
+    case top, right, bottom, left
 
-    var dragsLeftEdge: Bool { self == .topLeft || self == .bottomLeft }
-    var dragsTopEdge: Bool { self == .topLeft || self == .topRight }
+    var dragsLeftEdge: Bool { self == .topLeft || self == .bottomLeft || self == .left }
+    var dragsTopEdge: Bool { self == .topLeft || self == .topRight || self == .top }
+    var isHorizontalSide: Bool { self == .left || self == .right }
+    var isVerticalSide: Bool { self == .top || self == .bottom }
 }
 
 /// One page's editable text area. Fixed size: it never grows to fit text —
@@ -122,6 +123,8 @@ final class PageTextView: NSTextView {
             needsDisplay = true
         }
     }
+    fileprivate var canvasImageLayers: [CanvasOverlayView] = []
+    fileprivate var canvasSelectionLayer: CanvasOverlayView?
     private var floatingImageAccessibilityElements: [NSAccessibilityElement] = []
 
     /// Captions beneath this page's floating images, in the same coordinates.
@@ -138,7 +141,12 @@ final class PageTextView: NSTextView {
 
     /// The floating image under `point` (view coordinates), topmost first.
     func floatingImage(at point: NSPoint) -> (location: Int, rect: NSRect, image: NSImage)? {
-        floatingImages.reversed().first { viewRect(forFloating: $0.rect).contains(point) }
+        floatingImages.reversed().first { item in
+            let rect = viewRect(forFloating: item.rect)
+            guard let stack, stack.isPictureBookCanvas else { return rect.contains(point) }
+            let rotation = stack.floatingAttachment(at: item.location)?.rotationDegrees ?? 0
+            return ImageRotation.contains(point, in: rect, degrees: rotation)
+        }
     }
 
     /// The stack hosting this page. Sidebars are child views of a page view, so
@@ -158,13 +166,11 @@ final class PageTextView: NSTextView {
         let font = typingAttributes[.font] as? NSFont
         let paragraphStyle = typingAttributes[.paragraphStyle] as? NSParagraphStyle
         let before = selectedRange().location
+        if forwardPasteToNewTextBox({ $0.paste(sender) }) { return }
         super.paste(sender)
         PasteStyling.adoptDestinationStyle(
             in: self,
-            range: PasteStyling.normalizeLineEndings(
-                in: self,
-                range: PasteStyling.pastedRange(from: before, to: selectedRange().location)
-            ),
+            range: PasteStyling.pastedRange(from: before, to: selectedRange().location),
             font: font,
             paragraphStyle: paragraphStyle
         )
@@ -222,10 +228,26 @@ final class PageTextView: NSTextView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard !Self.carriesUnacceptableFiles(sender.draggingPasteboard) else { return false }
-        return super.performDragOperation(sender)
+        isDropping = true
+        defer { isDropping = false }
+        guard super.performDragOperation(sender) else { return false }
+        PasteStyling.stripUnstorableCharacters(in: self)
+        return true
     }
 
+    /// True while a drop is in progress; see `PasteStyling.receivingOutsideText`.
+    private var isDropping = false
+
     override func readSelection(
+        from pboard: NSPasteboard,
+        type: NSPasteboard.PasteboardType
+    ) -> Bool {
+        PasteStyling.receivingOutsideText(in: self, isDropping: isDropping) {
+            readIncoming(from: pboard, type: type)
+        }
+    }
+
+    private func readIncoming(
         from pboard: NSPasteboard,
         type: NSPasteboard.PasteboardType
     ) -> Bool {
@@ -254,16 +276,88 @@ final class PageTextView: NSTextView {
     }
 
     @objc func pasteWithFormatting(_ sender: Any?) {
-        let before = selectedRange().location
+        if forwardPasteToNewTextBox({ $0.pasteWithFormatting(sender) }) { return }
         super.paste(sender)
-        PasteStyling.normalizeLineEndings(
-            in: self,
-            range: PasteStyling.pastedRange(from: before, to: selectedRange().location)
-        )
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        if forwardPasteToNewTextBox({ $0.pasteAsPlainText(sender) }) { return }
+        super.pasteAsPlainText(sender)
+    }
+
+    // MARK: Picture book canvas text
+
+    // A picture book page holds only images and text boxes: its own text is
+    // nothing but their anchors, and `shouldChangeText` refuses anything
+    // else. Words typed or pasted onto the bare page start a new text box
+    // and carry on inside it, instead of vanishing without a trace.
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        if let box = newCanvasTextBox(for: string) {
+            box.insertText(string, replacementRange: NSRange(location: NSNotFound, length: 0))
+            return
+        }
+        super.insertText(string, replacementRange: replacementRange)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        // Input methods compose (marked text) before they commit.
+        if let box = newCanvasTextBox(for: string) {
+            box.setMarkedText(
+                string, selectedRange: selectedRange,
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+            return
+        }
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    }
+
+    /// Starts a text box for `string` if this is a picture book page and the
+    /// string has words in it, and returns the box, entered for typing.
+    /// Whitespace alone (a stray Return or space) starts nothing.
+    private func newCanvasTextBox(for string: Any) -> SidebarTextView? {
+        guard let stack, stack.isPictureBookCanvas, isEditable else { return nil }
+        let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        guard text.contains(where: { !$0.isWhitespace && $0 != "\u{fffc}" }) else { return nil }
+        stack.insertSidebar()
+        return stack.enteredSidebarTextView
+    }
+
+    /// On a picture book page, a paste that brings text (rather than an
+    /// image) goes into a new text box via `paste`. Returns whether it did.
+    private func forwardPasteToNewTextBox(_ paste: (SidebarTextView) -> Void) -> Bool {
+        guard let stack, stack.isPictureBookCanvas, isEditable,
+              Self.pasteboardCarriesText(NSPasteboard.general)
+        else { return false }
+        stack.insertSidebar()
+        guard let box = stack.enteredSidebarTextView else { return false }
+        paste(box)
+        return true
+    }
+
+    /// Whether `pboard` holds text to paste rather than an image. Inkling's
+    /// own copied content counts as text when it has any words in it.
+    static func pasteboardCarriesText(_ pboard: NSPasteboard) -> Bool {
+        if let data = pboard.data(forType: .inklingRichText),
+           let decoded = RichTextCodec.decode(data) {
+            return decoded.string.contains { !$0.isWhitespace && $0 != "\u{fffc}" }
+        }
+        if NSImage.canInit(with: pboard) { return false }
+        if let urls = pboard.readObjects(forClasses: [NSURL.self], options: [
+            .urlReadingFileURLsOnly: true,
+        ]) as? [URL], !urls.isEmpty {
+            return false
+        }
+        guard let text = pboard.string(forType: .string) else { return false }
+        return text.contains { !$0.isWhitespace }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        if stack?.isPictureBookCanvas == true {
+            canvasSelectionLayer?.needsDisplay = true
+            return
+        }
         for item in floatingImages {
             item.image.draw(
                 in: viewRect(forFloating: item.rect),
@@ -277,9 +371,11 @@ final class PageTextView: NSTextView {
         for caption in floatingCaptions {
             ImageCaption.draw(caption.text, in: viewRect(forFloating: caption.rect), font: caption.font)
         }
-        stack?.drawImageSelection(in: self)
-        stack?.drawSidebarSelection(in: self)
-        stack?.drawSnapGuide(in: self)
+        // Selection, handles and snap guides draw in the overlay above this
+        // view, never here: AppKit backs the text area with its own content
+        // sublayer, which sits over whatever this view draws, so handles drawn
+        // here showed only where they stuck out past the text area.
+        canvasSelectionLayer?.needsDisplay = true
     }
 
     override func accessibilityChildren() -> [Any]? {
@@ -328,6 +424,26 @@ final class PageTextView: NSTextView {
 
     // MARK: - Image dragging
     //
+    /// The whole sheet of paper takes presses, margins included.
+    ///
+    /// `NSTextView` claims only its text container's area (measured in the
+    /// running app, 24 Dec 2026), so a press in a page's margins fell through
+    /// to the canvas behind it. The canvas treats any press as "click beside
+    /// the text": it moved the caret and deselected the image. So a resize
+    /// handle or text box reaching into the margin could never be grabbed:
+    /// every edge of a full-page picture book image, and the outer half of a
+    /// manuscript image's corner handles. Subviews (sidebar and text boxes)
+    /// are still asked first, since the text view's refusal skips them too.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if let hit = super.hitTest(point) { return hit }
+        guard !isHidden, frame.contains(point) else { return nil }
+        let local = convert(point, from: superview)
+        for subview in subviews.reversed() where !subview.isHidden {
+            if let hit = subview.hitTest(local) { return hit }
+        }
+        return self
+    }
+
     // The drag session lives on the stack, not here, because a drag can carry an
     // image onto a different page — and therefore into a different view — partway
     // through. The stack owns the coordinate conversion.
@@ -337,6 +453,8 @@ final class PageTextView: NSTextView {
         // Sidebars first (they sit above the text and own their own hit area),
         // then image handles — handles sit on the image's corners and extend
         // past its edge, so an image-body hit test would swallow them.
+        if stack?.isPictureBookCanvas == true,
+           stack?.beginImageResize(at: point, windowPoint: event.locationInWindow, in: self) == true { return }
         if stack?.handleSidebarMouseDown(at: point, in: self, event: event) == true { return }
         // Double-clicking an image edits its caption.
         if event.clickCount == 2, let hit = floatingImage(at: point) {
@@ -346,6 +464,11 @@ final class PageTextView: NSTextView {
         if stack?.beginImageResize(at: point, windowPoint: event.locationInWindow, in: self) == true { return }
         if stack?.beginImageDrag(at: point, in: self) == true { return }
         stack?.clearImageSelection()
+        if stack?.isPictureBookCanvas == true {
+            window?.makeFirstResponder(self)
+            setSelectedRange(NSRange(location: textStorage?.length ?? 0, length: 0))
+            return
+        }
         // NSTextView tracks the whole click (or drag, or double-click) inside
         // super.mouseDown; every selection change it makes is mouse-driven.
         isTrackingMouse = true
@@ -380,6 +503,17 @@ final class PageTextView: NSTextView {
             remove.target = stack
             menu.addItem(remove)
         }
+        if stack.isPictureBookCanvas {
+            let reduce = NSMenuItem(
+                title: "Reduce Image to Half Size",
+                action: #selector(PageStackView.halveSelectedImage(_:)),
+                keyEquivalent: ""
+            )
+            reduce.target = stack
+            menu.addItem(reduce)
+            return menu
+        }
+
         menu.addItem(.separator())
         let follow = NSMenuItem(
             title: "Follow Text",
@@ -427,6 +561,15 @@ final class PageTextView: NSTextView {
         // Undo and redo replay the user's own earlier edits, so they are never
         // an accidental deletion: undoing a dropped image has to remove it.
         let isReplaying = undoManager?.isUndoing == true || undoManager?.isRedoing == true
+        if !isReplaying, stack?.isPictureBookCanvas == true,
+           let replacementString, !replacementString.isEmpty,
+           !replacementString.allSatisfy({ $0 == "\u{fffc}" }) {
+            // Text belongs in a text box. Typing and pasting start one
+            // (`newCanvasTextBox`); anything else that gets here — a dropped
+            // string, a Service — is refused audibly, not silently.
+            NSSound.beep()
+            return false
+        }
         if replacementString != nil, !isReplaying,
            stack?.containsProtectedObject(in: affectedCharRange) == true {
             // Say so: a keystroke that silently did nothing read as a hang.
@@ -592,6 +735,24 @@ final class PageTextView: NSTextView {
 
 /// The scrolling document view: a vertical stack of fixed-size page views, all
 /// sharing one text storage and one layout manager.
+private final class CanvasOverlayView: NSView {
+    let order: Int
+    let render: () -> Void
+    override var isFlipped: Bool { true }
+
+    init(frame: NSRect, order: Int, render: @escaping () -> Void) {
+        self.order = order
+        self.render = render
+        super.init(frame: frame)
+        autoresizingMask = [.width, .height]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) { render() }
+}
+
 final class PageStackView: NSView, NSTextStorageDelegate {
 
     /// Breathing room between the paper edge and the canvas edge, so a page
@@ -599,6 +760,7 @@ final class PageStackView: NSView, NSTextStorageDelegate {
     static let canvasPadding: CGFloat = 16
 
     let pageLayout: PagedEditorLayout
+    var isPictureBookCanvas: Bool { pageLayout == .pictureBook }
     let storage: NSTextStorage
     let sharedLayoutManager: CalloutLayoutManager
 
@@ -850,7 +1012,13 @@ final class PageStackView: NSView, NSTextStorageDelegate {
     /// The in-flight image resize, if the user is dragging a corner handle.
     var resizeSession: ImageResizeSession?
     /// Character index of the selected image, which shows resize handles.
-    var selectedImageLocation: Int?
+    var selectedImageLocation: Int? {
+        didSet {
+            if oldValue != selectedImageLocation && isPictureBookCanvas {
+                pageViews.forEach { $0.canvasSelectionLayer?.needsDisplay = true }
+            }
+        }
+    }
     private var imageInspectorPopover: NSPopover?
 
     // Sidebars: one child editor per anchor in the storage, hosted by the page
@@ -860,7 +1028,12 @@ final class PageStackView: NSView, NSTextStorageDelegate {
     /// Each sidebar's page and its rect in that page's container coordinates.
     var sidebarPlacements: [ObjectIdentifier: (page: Int, rect: NSRect)] = [:]
     var selectedSidebar: ObjectIdentifier?
-    var enteredSidebar: ObjectIdentifier?
+    var enteredSidebar: ObjectIdentifier? {
+        didSet {
+            guard oldValue != enteredSidebar, isPictureBookCanvas else { return }
+            DispatchQueue.main.async { [weak self] in self?.formatController?.refreshCanvasFormatting() }
+        }
+    }
     var sidebarMoveSession: SidebarDragSession?
     var sidebarResizeSession: SidebarDragSession?
 
@@ -935,15 +1108,16 @@ final class PageStackView: NSView, NSTextStorageDelegate {
         // Paper is white in every appearance, so the ink must be explicitly dark.
         view.textColor = .black
         view.insertionPointColor = .black
+        installSelectionLayer(on: view)
         configurePage?(view)
         addSubview(view)
         pageViews.append(view)
     }
 
     /// Where page `page`'s sheet of paper sits in stack coordinates — the pure
-    /// page geometry nudged right by the canvas padding.
+    /// page geometry inset from the top and leading edges of the canvas.
     func paperFrame(forPage page: Int) -> NSRect {
-        pageLayout.paperRect(forPage: page).offsetBy(dx: Self.canvasPadding, dy: 0)
+        pageLayout.paperRect(forPage: page).offsetBy(dx: Self.canvasPadding, dy: Self.canvasPadding)
     }
 
     private func removeLastPage() {
@@ -972,7 +1146,7 @@ final class PageStackView: NSView, NSTextStorageDelegate {
     }
 
     private func resizeToFitPages() {
-        let height = pageLayout.documentHeight(forPageCount: max(1, pageViews.count))
+        let height = Self.canvasPadding + pageLayout.documentHeight(forPageCount: pageViews.count)
         // Never shrink below the viewport, or the last page can't scroll to a
         // comfortable position.
         let viewportHeight = enclosingScrollView?.contentSize.height ?? 0
@@ -1339,6 +1513,8 @@ extension PageStackView {
         var caption: String?
         var captionFont: NSFont?
         var captionHeight: CGFloat = 0
+        var rotationDegrees: Double = 0
+        var visibleRect: NSRect { ImageRotation.bounds(of: contentRect, degrees: rotationDegrees) }
 
         /// The image and its caption together — what text wraps around and
         /// what has to fit on the page.
@@ -1399,6 +1575,15 @@ extension PageStackView {
                 .inklingImportedImagePlacementHint, at: range.location, effectiveRange: nil
             ) as? ImportedImagePlacementHint
             floating.caption = caption
+            floating.rotationDegrees = ImageRotation.normalized(
+                storage.attribute(.inklingImageRotation, at: range.location, effectiveRange: nil) as? Double
+            )
+            if isPictureBookCanvas, floating.position == nil {
+                floating.position = FloatingImagePosition(page: 0, origin: CGPoint(
+                    x: (pageLayout.paperSize.width - size.width) / 2,
+                    y: (pageLayout.paperSize.height - size.height) / 2
+                ))
+            }
             replacements.append((range, floating))
         }
 
@@ -1407,7 +1592,7 @@ extension PageStackView {
         // documents the intent and survives that changing.)
         for (range, attachment) in replacements.sorted(by: { $0.0.location > $1.0.location }) {
             storage.addAttribute(.attachment, value: attachment, range: range)
-            if joiningImageOnlyLines {
+            if joiningImageOnlyLines && !isPictureBookCanvas {
                 ImageOnlyLine.joinToPrecedingParagraph(in: storage, at: range.location)
             }
         }
@@ -1422,7 +1607,7 @@ extension PageStackView {
     /// page. A narrower image can wrap its caption onto more lines, so the
     /// fit is re-checked once after shrinking.
     private func fittedFloatingSize(_ natural: NSSize, caption: String?, at location: Int) -> NSSize {
-        let page = NSSize(width: pageLayout.contentWidth, height: pageLayout.contentHeight)
+        let page = isPictureBookCanvas ? pageLayout.paperSize : NSSize(width: pageLayout.contentWidth, height: pageLayout.contentHeight)
         let font = captionFont(at: location)
         return FloatingImagePlacement.fittedSize(natural, within: page) { width in
             caption.map { ImageCaption.height(of: $0, width: width, font: font) } ?? 0
@@ -1480,6 +1665,7 @@ extension PageStackView {
         rebuildPages()
         syncSidebarViews()
         var exclusions = layoutSidebars()
+        if isPictureBookCanvas { exclusions.removeAll() }
         var placements = explicitFloatingPlacements()
         for placement in placements { appendExclusion(for: placement, to: &exclusions) }
         installExclusions(exclusions, growingToFit: placements)
@@ -1520,7 +1706,95 @@ extension PageStackView {
         }
 
         positionSidebarViews()
+        if isPictureBookCanvas { syncCanvasLayers(placements) }
         needsDisplay = true
+    }
+
+    /// The topmost subview of every page, drawing image and sidebar
+    /// selection and snap guides over everything on the page.
+    private func installSelectionLayer(on page: PageTextView) {
+        guard page.canvasSelectionLayer == nil else { return }
+        let selection = CanvasOverlayView(frame: page.bounds, order: Int.max) { [weak self, weak page] in
+            guard let self, let page else { return }
+            self.drawImageSelection(in: page)
+            self.drawSidebarSelection(in: page)
+            self.drawSnapGuide(in: page)
+        }
+        page.addSubview(selection)
+        page.canvasSelectionLayer = selection
+    }
+
+    private func syncCanvasLayers(_ placements: [FloatingPlacement]) {
+        for (index, page) in pageViews.enumerated() {
+            page.canvasImageLayers.forEach { $0.removeFromSuperview() }
+            page.canvasImageLayers = placements.filter { $0.page == index }.map { placement in
+                let layer = CanvasOverlayView(frame: page.bounds, order: placement.location) { [weak page] in
+                    guard let page else { return }
+                    ImageRotation.draw(placement.image, in: page.viewRect(forFloating: placement.contentRect),
+                                       degrees: placement.rotationDegrees)
+                    if let caption = placement.caption, let font = placement.captionFont {
+                        let rect = ImageCaption.textRect(below: placement.visibleRect, height: placement.captionHeight)
+                        ImageCaption.draw(caption, in: page.viewRect(forFloating: rect), font: font)
+                    }
+                }
+                page.addSubview(layer)
+                return layer
+            }
+            installSelectionLayer(on: page)
+            page.sortSubviews({ lhs, rhs, _ in
+                let lhsOrder = (lhs as? CanvasOverlayView)?.order ?? (lhs as? SidebarTextView)?.canvasLayerOrder ?? 0
+                let rhsOrder = (rhs as? CanvasOverlayView)?.order ?? (rhs as? SidebarTextView)?.canvasLayerOrder ?? 0
+                if lhsOrder == rhsOrder { return .orderedSame }
+                return lhsOrder < rhsOrder ? .orderedAscending : .orderedDescending
+            }, context: nil)
+            page.canvasSelectionLayer?.needsDisplay = true
+            page.needsDisplay = true
+        }
+    }
+
+    private var selectedCanvasLayer: Int? {
+        selectedSidebar.flatMap { sidebarAnchorRange(for: $0)?.location } ?? selectedImageLocation
+    }
+
+    func moveCanvasLayer(forward: Bool) {
+        guard isPictureBookCanvas, let selected = selectedCanvasLayer else { return }
+        var layers: [Int] = []
+        storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            if value is SidebarAttachment || value is FloatingImageAttachment { layers.append(range.location) }
+        }
+        guard let index = layers.firstIndex(of: selected) else { return }
+        let neighbor = index + (forward ? 1 : -1)
+        guard layers.indices.contains(neighbor) else { return }
+        swapCanvasLayers(selected, layers[neighbor], actionName: forward ? "Bring Forward" : "Send Backward")
+    }
+
+    private func swapCanvasLayers(_ first: Int, _ second: Int, actionName: String) {
+        guard first < storage.length, second < storage.length else { return }
+        let firstRange = NSRange(location: first, length: 1)
+        let secondRange = NSRange(location: second, length: 1)
+        let firstAnchor = storage.attributedSubstring(from: firstRange)
+        let secondAnchor = storage.attributedSubstring(from: secondRange)
+        let sidebar = firstAnchor.attribute(.attachment, at: 0, effectiveRange: nil) as? SidebarAttachment
+        exitSidebar()
+        clearImageSelection()
+        selectedSidebar = nil
+        storage.beginEditing()
+        storage.replaceCharacters(in: firstRange, with: secondAnchor)
+        storage.replaceCharacters(in: secondRange, with: firstAnchor)
+        storage.endEditing()
+        undoManager?.registerUndo(withTarget: self) { stack in
+            stack.swapCanvasLayers(second, first, actionName: actionName)
+        }
+        undoManager?.setActionName(actionName)
+        rebuildFloatingImageLayout()
+        if let page = pageViews.first {
+            if let sidebar {
+                selectSidebar(ObjectIdentifier(sidebar), in: page)
+            } else {
+                selectImage(at: second, in: page)
+            }
+            page.didChangeText()
+        }
     }
 
     private static func sameFloatingImages(
@@ -1545,7 +1819,7 @@ extension PageStackView {
         for placement: FloatingPlacement,
         to exclusions: inout [Int: [NSBezierPath]]
     ) {
-        guard var rect = FloatingImagePlacement.exclusionRect(
+        guard !isPictureBookCanvas, var rect = FloatingImagePlacement.exclusionRect(
             contentRect: placement.footprintRect,
             contentWidth: pageLayout.contentWidth,
             gutter: Self.imageGutter,
@@ -1629,16 +1903,8 @@ extension PageStackView {
                 floating.position = nil
                 return
             }
-            let position = normalizedPosition(
-                savedPosition,
-                imageSize: floating.displaySize,
-                captionHeight: captionHeight(
-                    of: floating,
-                    width: floating.displaySize.width,
-                    at: location
-                )
-            )
-            if position != savedPosition { floating.position = position }
+            normalizePosition(of: floating, at: location)
+            let position = floating.position ?? savedPosition
             // The paper origin converts straight to container coordinates.
             placements.append(withCaption(FloatingPlacement(
                 location: location,
@@ -1792,13 +2058,14 @@ extension PageStackView {
         _ placement: FloatingPlacement,
         of floating: FloatingImageAttachment
     ) -> FloatingPlacement {
-        guard let caption = ImageCaption.normalized(floating.caption) else { return placement }
         var placement = placement
+        placement.rotationDegrees = isPictureBookCanvas ? floating.rotationDegrees : 0
+        guard let caption = ImageCaption.normalized(floating.caption) else { return placement }
         let font = captionFont(at: placement.location)
         placement.caption = caption
         placement.captionFont = font
         placement.captionHeight = ImageCaption.height(
-            of: caption, width: placement.contentRect.width, font: font
+            of: caption, width: placement.visibleRect.width, font: font
         )
         return placement
     }
@@ -1847,13 +2114,19 @@ extension PageStackView {
         imageInspectorPopover?.close()
         let popover = NSPopover()
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 360, height: 220)
+        popover.contentSize = NSSize(width: 360, height: isPictureBookCanvas ? 260 : 220)
         popover.contentViewController = NSHostingController(rootView: ImageInspectorView(
             caption: attachment.caption,
             followsText: attachment.position == nil,
-            onApply: { [weak self, weak popover, weak attachment] caption, followsText in
+            allowsTextFlow: !isPictureBookCanvas,
+            rotationDegrees: isPictureBookCanvas ? attachment.rotationDegrees : nil,
+            widthInches: Double(attachment.displaySize.width / 72),
+            onApply: { [weak self, weak popover, weak attachment] caption, followsText, rotation, width in
                 if let self, let attachment {
-                    self.applyImageSettings(caption: caption, followsText: followsText, to: attachment)
+                    self.applyImageSettings(
+                        caption: caption, followsText: followsText, rotation: rotation,
+                        width: width * 72, to: attachment
+                    )
                 }
                 popover?.close()
             },
@@ -1874,16 +2147,63 @@ extension PageStackView {
     /// a character index because the popover outlives the click that opened
     /// it: text edited meanwhile would shift a remembered index onto another
     /// image. Does nothing if the image has since been deleted.
-    func applyImageSettings(caption: String, followsText: Bool, to attachment: FloatingImageAttachment) {
+    func applyImageSettings(
+        caption: String, followsText: Bool, rotation: Double? = nil, width: CGFloat? = nil,
+        to attachment: FloatingImageAttachment
+    ) {
         guard let location = location(of: attachment) else { return }
         let captionChanged = ImageCaption.normalized(caption) != attachment.caption
         let placementChanged = followsText != (attachment.position == nil)
-        guard captionChanged || placementChanged else { return }
+        let requestedRotation = rotation.map { ImageRotation.normalized($0) }
+        let rotationChanged = isPictureBookCanvas && requestedRotation.map { $0 != attachment.rotationDegrees } == true
+        let widthChanged = isPictureBookCanvas && width.map {
+            $0.isFinite && $0 > 0 && abs($0 - attachment.displaySize.width) > 0.01
+        } == true
+        guard captionChanged || placementChanged || rotationChanged || widthChanged else { return }
         undoManager?.beginUndoGrouping()
         setCaption(caption, ofImageAt: location)
         setImageFollowsText(followsText, at: location)
+        if rotationChanged || widthChanged {
+            rotateImage(
+                at: location, to: requestedRotation ?? attachment.rotationDegrees,
+                width: widthChanged ? width : nil
+            )
+        }
         undoManager?.endUndoGrouping()
         undoManager?.setActionName("Edit Image")
+    }
+
+    func rotateImage(at location: Int, to degrees: Double, width: CGFloat? = nil) {
+        guard isPictureBookCanvas, let image = floatingAttachment(at: location),
+              let position = currentPosition(ofImageAt: location) else { return }
+        let angle = ImageRotation.normalized(degrees)
+        let oldSize = image.displaySize
+        let requestedWidth = width.map { min(max($0, 1), hypot(pageLayout.paperSize.width, pageLayout.paperSize.height)) } ?? oldSize.width
+        let desiredSize = CGSize(width: requestedWidth, height: oldSize.height * (requestedWidth / oldSize.width))
+        let size = ImageRotation.fittedSize(desiredSize, degrees: angle, paperSize: pageLayout.paperSize) { width in
+            self.captionHeight(of: image, width: width, at: location)
+        }
+        guard angle != image.rotationDegrees || size != oldSize else { return }
+        var centered = position
+        centered.origin.x += (oldSize.width - size.width) / 2
+        centered.origin.y += (oldSize.height - size.height) / 2
+        applyRotation(angle, size: size, position: centered, to: image)
+    }
+
+    private func applyRotation(
+        _ angle: Double, size: NSSize, position: FloatingImagePosition?, to image: FloatingImageAttachment
+    ) {
+        guard let location = location(of: image) else { return }
+        let oldAngle = image.rotationDegrees
+        let oldSize = image.displaySize
+        let oldPosition = image.position
+        image.rotationDegrees = angle
+        setImageGeometry(size: size, position: position, importedPlacementHint: nil, at: location)
+        undoManager?.registerUndo(withTarget: self) { stack in
+            stack.applyRotation(oldAngle, size: oldSize, position: oldPosition, to: image)
+        }
+        undoManager?.setActionName(angle == oldAngle ? "Resize Image" : "Rotate Image")
+        pageViews.first?.didChangeText()
     }
 
     @objc func followSelectedImageText(_ sender: Any?) {
@@ -1897,6 +2217,7 @@ extension PageStackView {
     }
 
     private func setImageFollowsText(_ followsText: Bool, at location: Int) {
+        guard !isPictureBookCanvas else { return }
         guard let attachment = floatingAttachment(at: location) else { return }
         let oldPosition = attachment.position
         let oldHint = attachment.importedPlacementHint
@@ -2087,6 +2408,10 @@ extension PageStackView {
                 origin, imageSize: session.size, paperSize: pageLayout.paperSize
             )
         )
+        if isPictureBookCanvas, attachment.rotationDegrees != 0 {
+            attachment.position = FloatingImagePosition(page: page, origin: origin)
+            normalizePosition(of: attachment, at: session.location)
+        }
         attachment.importedPlacementHint = nil
         rebuildFloatingImageLayout()
         return true
@@ -2146,7 +2471,7 @@ extension PageStackView {
 
     /// The page whose paper (or the gap below it) contains `y`.
     func targetPage(forStackY y: CGFloat) -> Int {
-        max(0, Int(floor(max(0, y) / pageLayout.pageStride)))
+        pageLayout.pageIndex(atY: y - Self.canvasPadding)
     }
 
     func floatingAttachment(at location: Int) -> FloatingImageAttachment? {
@@ -2252,23 +2577,40 @@ extension PageStackView {
         guard let location = selectedImageLocation,
               let item = pageView.floatingImages.first(where: { $0.location == location })
         else { return nil }
-        return pageView.viewRect(forFloating: item.rect)
+        let rect = pageView.viewRect(forFloating: item.rect)
+        let rotation = isPictureBookCanvas ? floatingAttachment(at: location)?.rotationDegrees ?? 0 : 0
+        return ImageRotation.bounds(of: rect, degrees: rotation)
     }
 
-    /// Corner handles for `imageRect`, sized so they stay constant on screen
+    /// Resize handles for `imageRect`, sized so they stay constant on screen
     /// regardless of the canvas magnification.
     func handleRects(for imageRect: NSRect) -> [(PageResizeHandle, NSRect)] {
         let magnification = enclosingScrollView?.magnification ?? 1
         let size = 11 / max(magnification, 0.01)
         let half = size / 2
-        let points: [(PageResizeHandle, NSPoint)] = [
+        var points: [(PageResizeHandle, NSPoint)] = [
             (.topLeft, NSPoint(x: imageRect.minX, y: imageRect.minY)),
             (.topRight, NSPoint(x: imageRect.maxX, y: imageRect.minY)),
             (.bottomLeft, NSPoint(x: imageRect.minX, y: imageRect.maxY)),
             (.bottomRight, NSPoint(x: imageRect.maxX, y: imageRect.maxY)),
         ]
+        if isPictureBookCanvas {
+            points += [
+                (.top, NSPoint(x: imageRect.midX, y: imageRect.minY)),
+                (.right, NSPoint(x: imageRect.maxX, y: imageRect.midY)),
+                (.bottom, NSPoint(x: imageRect.midX, y: imageRect.maxY)),
+                (.left, NSPoint(x: imageRect.minX, y: imageRect.midY)),
+            ]
+        }
         return points.map { handle, point in
-            (handle, NSRect(x: point.x - half, y: point.y - half, width: size, height: size))
+            var center = point
+            if isPictureBookCanvas {
+                // Keep the full handle and its stroke inside the paper's hit area.
+                let inset = half + 2 / max(magnification, 0.01)
+                center.x = min(max(center.x, inset), pageLayout.paperSize.width - inset)
+                center.y = min(max(center.y, inset), pageLayout.paperSize.height - inset)
+            }
+            return (handle, NSRect(x: center.x - half, y: center.y - half, width: size, height: size))
         }
     }
 
@@ -2286,8 +2628,10 @@ extension PageStackView {
         // they stay a constant size on screen at any zoom.
         let slop = 8 / max(enclosingScrollView?.magnification ?? 1, 0.01)
         let rects = handleRects(for: imageRect)
-        guard let handle = rects.first(where: {
-            $0.1.insetBy(dx: -slop, dy: -slop).contains(point)
+        let hits = rects.filter { $0.1.insetBy(dx: -slop, dy: -slop).contains(point) }
+        guard let handle = hits.min(by: { first, second in
+            hypot(first.1.midX - point.x, first.1.midY - point.y)
+                < hypot(second.1.midX - point.x, second.1.midY - point.y)
         })?.0 else { return false }
 
         resizeSession = ImageResizeSession(
@@ -2300,7 +2644,7 @@ extension PageStackView {
             originalImportedPlacementHint: attachment.importedPlacementHint,
             effectivePosition: FloatingImagePosition(
                 page: pageView.pageIndex,
-                origin: imageRect.origin
+                origin: isPictureBookCanvas ? attachment.position?.origin ?? imageRect.origin : imageRect.origin
             )
         )
         return true
@@ -2327,8 +2671,32 @@ extension PageStackView {
         )
         // Page content coordinates are flipped (y grows downward); window
         // coordinates are not, so the vertical component inverts.
-        let horizontalDelta = windowDelta.x / magnification
-        let verticalDelta = -windowDelta.y / magnification
+        let horizontalDelta = session.handle.isVerticalSide ? 0 : windowDelta.x / magnification
+        let verticalDelta = session.handle.isHorizontalSide ? 0 : -windowDelta.y / magnification
+        if isPictureBookCanvas, let image = floatingAttachment(at: session.location), image.rotationDegrees != 0 {
+            let bounds = ImageRotation.bounds(of: CGRect(origin: .zero, size: session.originalSize), degrees: image.rotationDegrees)
+            let proposed = ImageResizeGeometry.resizedSize(
+                original: bounds.size,
+                horizontalDelta: horizontalDelta * 2,
+                verticalDelta: verticalDelta * 2,
+                draggingLeftEdge: session.handle.dragsLeftEdge,
+                draggingTopEdge: session.handle.dragsTopEdge,
+                minimumWidth: 32,
+                maximumWidth: pageLayout.paperSize.width,
+                maximumHeight: pageLayout.paperSize.height
+            )
+            let scale = proposed.width / bounds.width
+            let size = ImageRotation.fittedSize(
+                CGSize(width: session.originalSize.width * scale, height: session.originalSize.height * scale),
+                degrees: image.rotationDegrees,
+                paperSize: pageLayout.paperSize
+            ) { self.captionHeight(of: image, width: $0, at: session.location) }
+            var position = session.effectivePosition
+            position.origin.x += (session.originalSize.width - size.width) / 2
+            position.origin.y += (session.originalSize.height - size.height) / 2
+            setImageGeometry(size: size, position: position, importedPlacementHint: nil, at: session.location)
+            return true
+        }
         // A positioned image's origin is fixed during a resize (only its size
         // changes), so growth has to stay within whatever room is left between
         // that origin and the page's own edges — not just the page's full
@@ -2350,9 +2718,13 @@ extension PageStackView {
         // below must never come out smaller than the image's own current
         // size, or merely starting a resize — even with no drag at all —
         // would immediately shrink it to fit a bound it already exceeded.
+        let leftEdge = isPictureBookCanvas ? 0 : pageLayout.leftMargin
+        let topEdge = isPictureBookCanvas ? 0 : pageLayout.topMargin
+        let availableWidth = isPictureBookCanvas ? pageLayout.paperSize.width : pageLayout.contentWidth
+        let availableHeight = isPictureBookCanvas ? pageLayout.paperSize.height : pageLayout.contentHeight
         let contentOrigin = CGPoint(
-            x: session.effectivePosition.origin.x - pageLayout.leftMargin,
-            y: session.effectivePosition.origin.y - pageLayout.topMargin
+            x: session.effectivePosition.origin.x - leftEdge,
+            y: session.effectivePosition.origin.y - topEdge
         )
         //
         // Which edge is pinned decides which direction the room is measured in.
@@ -2367,7 +2739,7 @@ extension PageStackView {
             session.originalSize.width,
             session.handle.dragsLeftEdge
                 ? contentOrigin.x + session.originalSize.width
-                : pageLayout.contentWidth - contentOrigin.x
+                : availableWidth - contentOrigin.x
         )
         // A caption sits below the image, so growing downward must leave it
         // room on the page.
@@ -2378,7 +2750,7 @@ extension PageStackView {
             session.originalSize.height,
             session.handle.dragsTopEdge
                 ? contentOrigin.y + session.originalSize.height
-                : pageLayout.contentHeight - contentOrigin.y - captionRoom
+                : availableHeight - contentOrigin.y - captionRoom
         )
         let size = ImageResizeGeometry.resizedSize(
             original: session.originalSize,
@@ -2390,12 +2762,15 @@ extension PageStackView {
             maximumWidth: max(32, maximumWidth),
             maximumHeight: max(32, maximumHeight)
         )
-        guard size != session.originalSize else { return true }
         var origin = session.effectivePosition.origin
-        if session.handle.dragsLeftEdge {
+        if session.handle.isVerticalSide {
+            origin.x += (session.originalSize.width - size.width) / 2
+        } else if session.handle.dragsLeftEdge {
             origin.x += session.originalSize.width - size.width
         }
-        if session.handle.dragsTopEdge {
+        if session.handle.isHorizontalSide {
+            origin.y += (session.originalSize.height - size.height) / 2
+        } else if session.handle.dragsTopEdge {
             origin.y += session.originalSize.height - size.height
         }
         let position = FloatingImagePosition(
@@ -2440,6 +2815,22 @@ extension PageStackView {
         undoManager?.setActionName("Resize Image")
         pageViews.first?.didChangeText()
         return true
+    }
+
+    @objc func halveSelectedImage(_ sender: Any?) {
+        guard isPictureBookCanvas, let location = selectedImageLocation,
+              let attachment = floatingAttachment(at: location),
+              let position = currentPosition(ofImageAt: location) else { return }
+        let size = attachment.displaySize
+        let smaller = NSSize(width: size.width / 2, height: size.height / 2)
+        let centered = FloatingImagePosition(page: position.page, origin: CGPoint(
+            x: position.origin.x + size.width / 4,
+            y: position.origin.y + size.height / 4
+        ))
+        resizeImage(
+            to: smaller, position: centered, importedPlacementHint: nil,
+            from: size, previousPosition: attachment.position, at: location
+        )
     }
 
     /// Undo/redo-able resize.
@@ -2531,23 +2922,31 @@ extension PageStackView {
             attachment.position = nil
             return
         }
+        let rotation = isPictureBookCanvas ? attachment.rotationDegrees : 0
+        let width = ImageRotation.bounds(
+            of: NSRect(origin: .zero, size: attachment.displaySize), degrees: rotation
+        ).width
         attachment.position = normalizedPosition(
             position,
             imageSize: attachment.displaySize,
-            captionHeight: captionHeight(
-                of: attachment,
-                width: attachment.displaySize.width,
-                at: location
-            )
+            captionHeight: captionHeight(of: attachment, width: width, at: location),
+            rotation: rotation
         )
     }
 
     private func normalizedPosition(
         _ position: FloatingImagePosition,
         imageSize: NSSize,
-        captionHeight: CGFloat
+        captionHeight: CGFloat,
+        rotation: Double = 0
     ) -> FloatingImagePosition {
-        FloatingImagePlacement.clampedPosition(
+        if rotation != 0 {
+            return FloatingImagePosition(page: position.page, origin: ImageRotation.clampedOrigin(
+                position.origin, size: imageSize, degrees: rotation,
+                paperSize: pageLayout.paperSize, captionHeight: captionHeight
+            ))
+        }
+        return FloatingImagePlacement.clampedPosition(
             position,
             imageSize: imageSize,
             captionHeight: captionHeight,
@@ -2555,7 +2954,7 @@ extension PageStackView {
         )
     }
 
-    /// Draws the selection outline and corner handles over the selected image.
+    /// Draws the selection outline and resize handles over the selected image.
     func drawImageSelection(in pageView: PageTextView) {
         guard let imageRect = selectedImageRect(in: pageView) else { return }
         let magnification = enclosingScrollView?.magnification ?? 1
@@ -2613,7 +3012,9 @@ extension PageStackView {
         // afterwards undid whatever the author had typed *before* it and left
         // the box sitting there.
         guard let target = focusedPageView ?? pageViews.first else { return }
-        let caret = target.selectedRange()
+        let caret = isPictureBookCanvas
+            ? NSRange(location: storage.length, length: 0)
+            : target.selectedRange()
         // Inserting over a selection *moves* that text into the box. The anchor
         // replaces the range it is given, so seeding the box with nil meant the
         // selected words were simply overwritten and an empty box appeared in
@@ -2651,7 +3052,7 @@ extension PageStackView {
         else { return }
         storage.replaceCharacters(in: anchorRange, with: attributed)
         target.didChangeText()
-        target.undoManager?.setActionName("Insert Sidebar")
+        target.undoManager?.setActionName(isPictureBookCanvas ? "Insert Text Box" : "Insert Sidebar")
         rebuildFloatingImageLayout()
 
         let id = ObjectIdentifier(sidebar)
@@ -2665,6 +3066,13 @@ extension PageStackView {
     /// Places a new sidebar against the right content edge, level with the
     /// caret's own line, so it lands beside where the author is writing.
     private func defaultSidebarPosition(width: CGFloat, caret: Int) -> FloatingImagePosition {
+        if isPictureBookCanvas {
+            let offset = CGFloat(sidebarAttachments.count % 6) * 18
+            return FloatingImagePosition(page: 0, origin: CGPoint(
+                x: (pageLayout.paperSize.width - width) / 2 + offset,
+                y: pageLayout.paperSize.height / 2 + offset
+            ))
+        }
         var page = 0
         var y: CGFloat = 0
         if storage.length > 0, sharedLayoutManager.numberOfGlyphs > 0 {
@@ -2696,7 +3104,7 @@ extension PageStackView {
         var attachments: [ObjectIdentifier: SidebarAttachment] = [:]
         storage.enumerateAttribute(
             .attachment, in: NSRange(location: 0, length: storage.length)
-        ) { value, _, _ in
+        ) { value, range, _ in
             guard let sidebar = value as? SidebarAttachment else { return }
             let id = ObjectIdentifier(sidebar)
             present.insert(id)
@@ -2704,6 +3112,7 @@ extension PageStackView {
             if sidebarViews[id] == nil {
                 sidebarViews[id] = makeSidebarView(for: sidebar)
             }
+            sidebarViews[id]?.canvasLayerOrder = range.location
         }
         for (id, view) in sidebarViews where !present.contains(id) {
             view.removeFromSuperview()
@@ -2718,7 +3127,8 @@ extension PageStackView {
     private func makeSidebarView(for sidebar: SidebarAttachment) -> SidebarTextView {
         let view = SidebarTextView.make(
             width: sidebar.width,
-            fontFamilyName: sidebarFontFamilyName
+            fontFamilyName: sidebarFontFamilyName,
+            isCanvasTextBox: isPictureBookCanvas
         )
         view.load(sidebar.contentData)
         view.title = sidebar.title
@@ -2752,6 +3162,13 @@ extension PageStackView {
         return view
     }
 
+    private func sidebarSize(_ sidebar: SidebarAttachment) -> NSSize {
+        let size = sidebar.displaySize
+        return isPictureBookCanvas
+            ? NSSize(width: size.width, height: size.height - SidebarStyle.headerHeight)
+            : size
+    }
+
     /// Resolves each sidebar to a page + page-local rect and returns the
     /// exclusion paths, keyed by page, for the body text to wrap around.
     func layoutSidebars() -> [Int: [NSBezierPath]] {
@@ -2762,7 +3179,14 @@ extension PageStackView {
             guard let view = sidebarViews[id] else { continue }
             view.setBoxWidth(sidebar.width)
             sidebar.contentHeight = view.fittingTextHeight()
-            let size = sidebar.displaySize
+            let size = sidebarSize(sidebar)
+            if isPictureBookCanvas, let position = sidebar.position {
+                sidebar.position = FloatingImagePosition(
+                    page: 0, origin: FloatingImagePlacement.clampedOrigin(
+                        position.origin, imageSize: size, paperSize: pageLayout.paperSize
+                    )
+                )
+            }
 
             let page: Int
             let rect: NSRect
@@ -2807,7 +3231,8 @@ extension PageStackView {
             let host = pageViews[placement.page]
             if view.superview !== host {
                 view.removeFromSuperview()
-                host.addSubview(view)
+                // Under the selection overlay, so the box's handles show.
+                host.addSubview(view, positioned: .below, relativeTo: host.canvasSelectionLayer)
             }
             view.frame = host.viewRect(forFloating: placement.rect)
         }
@@ -2857,10 +3282,15 @@ extension PageStackView {
 
     /// The sidebar whose box contains `point` on `pageView`.
     func sidebarID(at point: NSPoint, in pageView: PageTextView) -> ObjectIdentifier? {
-        sidebarPlacements.first { id, placement in
+        let matches = sidebarPlacements.filter { _, placement in
             placement.page == pageView.pageIndex
                 && pageView.viewRect(forFloating: placement.rect).contains(point)
-        }?.key
+        }
+        guard isPictureBookCanvas else { return matches.first?.key }
+        let imageOrder = pageView.floatingImage(at: point)?.location ?? -1
+        return matches.keys
+            .filter { (sidebarViews[$0]?.canvasLayerOrder ?? -1) > imageOrder }
+            .max { (sidebarViews[$0]?.canvasLayerOrder ?? -1) < (sidebarViews[$1]?.canvasLayerOrder ?? -1) }
     }
 
     /// True when the press was on a sidebar (select / enter / drag) or dismissed
@@ -2881,11 +3311,11 @@ extension PageStackView {
             // The header band is the rename target; the body of the box is the
             // text. A double-click therefore means two different things
             // depending on which one it landed on.
-            let onHeader = sidebarViewRect(id).map { located in
+            let onHeader = !isPictureBookCanvas && (sidebarViewRect(id).map { located in
                 located.view === pageView
                     && point.y >= located.rect.minY
                     && point.y < located.rect.minY + SidebarStyle.headerHeight
-            } ?? false
+            } ?? false)
 
             if event.clickCount >= 2 {
                 if onHeader {
@@ -2977,12 +3407,13 @@ extension PageStackView {
             // both how the drag maps to a width and how much room there is. A
             // leading drag widens the box as the cursor moves *left*, growing
             // into the column to the left of a right-pinned box.
-            let startLeft = (session.startPosition?.origin.x ?? pageLayout.leftMargin)
-                - pageLayout.leftMargin
+            let leftEdge = isPictureBookCanvas ? 0 : pageLayout.leftMargin
+            let availableWidth = isPictureBookCanvas ? pageLayout.paperSize.width : pageLayout.contentWidth
+            let startLeft = (session.startPosition?.origin.x ?? leftEdge) - leftEdge
             let startRight = startLeft + session.startWidth
             let room = session.edge == .leading
                 ? startRight
-                : pageLayout.contentWidth - startLeft
+                : availableWidth - startLeft
             let maxWidth = max(SidebarStyle.minWidth, room)
             let proposed = session.edge == .leading
                 ? session.startWidth - drag
@@ -3031,7 +3462,7 @@ extension PageStackView {
         sidebar.position = FloatingImagePosition(
             page: page,
             origin: FloatingImagePlacement.clampedOrigin(
-                origin, imageSize: sidebar.displaySize, paperSize: pageLayout.paperSize
+                origin, imageSize: sidebarSize(sidebar), paperSize: pageLayout.paperSize
             )
         )
         rebuildFloatingImageLayout()
@@ -3041,7 +3472,8 @@ extension PageStackView {
     func endSidebarDrag() -> Bool {
         let session = sidebarMoveSession ?? sidebarResizeSession
         guard let session else { return false }
-        let actionName = sidebarResizeSession != nil ? "Resize Sidebar" : "Move Sidebar"
+        let action = sidebarResizeSession != nil ? "Resize" : "Move"
+        let actionName = isPictureBookCanvas ? "\(action) Text Box" : "\(action) Sidebar"
         sidebarMoveSession = nil
         sidebarResizeSession = nil
         activeSnapGuide = nil
@@ -3169,7 +3601,7 @@ extension PageStackView: NSMenuItemValidation {
             let index = item.tag
             item.state = TextStyle.allCases.indices.contains(index)
                 && controller.currentStyle == TextStyle.allCases[index] ? .on : .off
-            return !insideBox
+            return !insideBox || isPictureBookCanvas
         case #selector(applyCalloutKind(_:)):
             let index = item.tag
             item.state = CalloutKind.allCases.indices.contains(index)
@@ -3177,10 +3609,14 @@ extension PageStackView: NSMenuItemValidation {
             return !insideBox
         case #selector(removeCalloutBox(_:)):
             return !insideBox && controller.currentCallout != nil
-        case #selector(insertSidebarBox(_:)), #selector(insertImageFromFile(_:)):
-            return !insideBox
+        case #selector(insertSidebarBox(_:)):
+            item.title = isPictureBookCanvas ? "Insert Text Box" : "Insert Sidebar"
+            return !insideBox || isPictureBookCanvas
+        case #selector(insertImageFromFile(_:)):
+            return !insideBox || isPictureBookCanvas
         default:
             return true
         }
     }
 }
+

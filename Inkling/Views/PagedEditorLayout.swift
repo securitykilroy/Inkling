@@ -45,6 +45,11 @@ final class PagedEditorScrollView: NSScrollView {
         return min(1, viewportWidth / canvasWidth)
     }
 
+    static func pictureBookFit(widthFit: CGFloat, availableHeight: CGFloat, sheetHeight: CGFloat) -> CGFloat {
+        guard availableHeight > 0, sheetHeight > 0 else { return widthFit }
+        return min(widthFit, availableHeight / sheetHeight)
+    }
+
     override func layout() {
         super.layout()
         fitAndCenterPage()
@@ -56,14 +61,20 @@ final class PagedEditorScrollView: NSScrollView {
         defer { isFittingPage = false }
 
         let visibleTop = contentView.bounds.minY
-        let fitMagnification = max(
-            minMagnification,
-            Self.fitMagnification(
-                viewportWidth: contentSize.width,
-                canvasWidth: canvasWidth
-            )
-        )
-        let desiredMagnification = max(fitMagnification, userMagnification ?? fitMagnification)
+        let widthFit = Self.fitMagnification(viewportWidth: contentSize.width, canvasWidth: canvasWidth)
+        let isPictureBook = (documentView as? PageStackView)?.isPictureBookCanvas == true
+        let automaticFit: CGFloat
+        if isPictureBook, let stack = documentView as? PageStackView {
+            let availableHeight = contentSize.height - contentInsets.top - contentInsets.bottom
+            let sheetHeight = stack.pageLayout.paperSize.height + 2 * PageStackView.canvasPadding
+            automaticFit = Self.pictureBookFit(widthFit: widthFit, availableHeight: availableHeight, sheetHeight: sheetHeight)
+        } else {
+            automaticFit = widthFit
+        }
+        let fitMagnification = max(minMagnification, automaticFit)
+        let desiredMagnification = isPictureBook
+            ? userMagnification ?? fitMagnification
+            : max(fitMagnification, userMagnification ?? fitMagnification)
         if abs(magnification - desiredMagnification) > 0.001 {
             magnification = desiredMagnification
         }
@@ -128,6 +139,15 @@ struct PagedEditorLayout: Equatable {
         bottomMargin: 72,
         leftMargin: 72,
         rightMargin: 72,
+        pageGap: 24
+    )
+
+    static let pictureBook = PagedEditorLayout(
+        paperSize: NSSize(width: 612, height: 612),
+        topMargin: 36,
+        bottomMargin: 36,
+        leftMargin: 36,
+        rightMargin: 36,
         pageGap: 24
     )
 

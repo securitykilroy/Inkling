@@ -34,6 +34,30 @@ final class InklingUITests: XCTestCase {
     }
 
     @MainActor
+    func testDiscardingANewChapterClosesOnlyTheWindow() {
+        let app = XCUIApplication()
+        app.launch()
+
+        let window = app.windows.firstMatch
+        if !window.waitForExistence(timeout: 3) {
+            app.typeKey("n", modifierFlags: .command)
+        }
+
+        let file = app.menuBars.menuBarItems["File"]
+        file.click()
+        file.menuItems["New Chapter"].click()
+        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 5))
+
+        app.typeKey("w", modifierFlags: .command)
+        let discard = app.buttons.matching(identifier: "DontSaveButton").firstMatch
+        XCTAssertTrue(discard.waitForExistence(timeout: 5))
+        discard.click()
+
+        XCTAssertTrue(window.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.state == .runningForeground || app.state == .runningBackground)
+    }
+
+    @MainActor
     func testLaunchPerformance() throws {
         // This measures how long it takes to launch your application.
         measure(metrics: [XCTApplicationLaunchMetric()]) {

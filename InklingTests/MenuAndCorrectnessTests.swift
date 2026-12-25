@@ -40,6 +40,15 @@ struct MenuAndCorrectnessTests {
         #expect(styles.map(\.keyEquivalent) == ["1", "2", "3", "0"])
     }
 
+    @Test func newProjectTypesAreDirectMenuCommands() throws {
+        let file = try #require(MainMenu.build().item(withTitle: "File")?.submenu)
+        let new = try #require(file.item(withTitle: "New")?.submenu)
+        #expect(new.items.map(\.title) == ["Manuscript", "Picture Book"])
+        #expect(new.items.first?.action == #selector(NSDocumentController.newDocument(_:)))
+        #expect(new.items.last?.action == #selector(AppDelegate.newPictureBook(_:)))
+        #expect(new.items.last?.keyEquivalentModifierMask == [.command, .control])
+    }
+
     /// One owner per shortcut: the same key equivalent twice makes AppKit
     /// pick one silently.
     @Test func noTwoMenuItemsShareAShortcut() {

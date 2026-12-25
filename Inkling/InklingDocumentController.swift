@@ -11,6 +11,22 @@ import AppKit
 
 final class InklingDocumentController: NSDocumentController {
 
+    func newPictureBook() {
+        guard let defaultType else { return }
+        do {
+            let document = try makeUntitledDocument(ofType: defaultType)
+            guard let book = document as? InklingDocument, let context = book.managedObjectContext else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            _ = ProjectViewModel(context: context, newProjectKind: .pictureBook)
+            addDocument(book)
+            book.makeWindowControllers()
+            book.showWindows()
+        } catch {
+            NSApp.presentError(error)
+        }
+    }
+
     static func isReplaceableUntitled(fileURL: URL?, isDocumentEdited: Bool) -> Bool {
         fileURL == nil && !isDocumentEdited
     }

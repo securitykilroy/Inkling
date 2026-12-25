@@ -22,6 +22,9 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
 
     /// Called after the text changes, so PageStackView can push the new content
     /// back into the anchor attachment, re-measure the box, and dirty the doc.
+    var isCanvasTextBox = false
+    var canvasLayerOrder = 0
+
     var onEdited: (() -> Void)?
     /// Called when the box stops being edited (lost first responder), so the
     /// host can drop the "entered" state and redraw selection chrome.
@@ -73,25 +76,35 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
         super.paste(sender)
         PasteStyling.adoptDestinationStyle(
             in: self,
-            range: PasteStyling.normalizeLineEndings(
-                in: self,
-                range: PasteStyling.pastedRange(from: before, to: selectedRange().location)
-            ),
+            range: PasteStyling.pastedRange(from: before, to: selectedRange().location),
             font: font,
             paragraphStyle: paragraphStyle
         )
     }
 
     @objc func pasteWithFormatting(_ sender: Any?) {
-        let before = selectedRange().location
         super.paste(sender)
-        PasteStyling.normalizeLineEndings(
-            in: self,
-            range: PasteStyling.pastedRange(from: before, to: selectedRange().location)
-        )
     }
 
-    static func make(width: CGFloat, fontFamilyName: String? = nil) -> SidebarTextView {
+    // Text arriving from outside (paste, drop, Services) loses what RTF can't
+    // store: see `PasteStyling.stripUnstorableCharacters`.
+    private var isDropping = false
+
+    override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        PasteStyling.receivingOutsideText(in: self, isDropping: isDropping) {
+            super.readSelection(from: pboard, type: type)
+        }
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isDropping = true
+        defer { isDropping = false }
+        guard super.performDragOperation(sender) else { return false }
+        PasteStyling.stripUnstorableCharacters(in: self)
+        return true
+    }
+
+    static func make(width: CGFloat, fontFamilyName: String? = nil, isCanvasTextBox: Bool = false) -> SidebarTextView {
         let storage = NSTextStorage()
         let layoutManager = NSLayoutManager()
         let container = NSTextContainer(size: NSSize(
@@ -108,6 +121,7 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
             frame: NSRect(x: 0, y: 0, width: width, height: SidebarStyle.boxHeight(forContentHeight: 0)),
             textContainer: container
         )
+        view.isCanvasTextBox = isCanvasTextBox
         view.drawsBackground = false
         view.isRichText = true
         view.allowsUndo = true
@@ -139,7 +153,7 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
 
     /// Text is inset below the header band and within the side padding.
     override var textContainerOrigin: NSPoint {
-        NSPoint(x: SidebarStyle.padding, y: SidebarStyle.headerHeight + SidebarStyle.padding)
+        NSPoint(x: SidebarStyle.padding, y: SidebarStyle.padding + (isCanvasTextBox ? 0 : SidebarStyle.headerHeight))
     }
 
     /// Passive until entered: decline hit-testing so clicks reach the host, which
@@ -151,6 +165,11 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
     /// and be read as a press on the box, ending the rename on the first click.
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
+        if isCanvasTextBox, let host = superview as? PageTextView,
+           let stack = host.pageStack,
+           stack.sidebarID(at: point, in: host).flatMap({ stack.sidebarViews[$0] }) !== self {
+            return nil
+        }
         if let field = titleField, field.frame.contains(local) {
             return field.hitTest(local) ?? field
         }
@@ -172,7 +191,7 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
     /// Whether `point` (in this view's coordinates) lands on the header band,
     /// which is the rename target rather than part of the box's text.
     func isInHeaderBand(_ point: NSPoint) -> Bool {
-        point.y >= 0 && point.y < SidebarStyle.headerHeight
+        !isCanvasTextBox && point.y >= 0 && point.y < SidebarStyle.headerHeight
             && point.x >= 0 && point.x < bounds.width
     }
 
@@ -240,11 +259,37 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
 
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned, isEntered {
+        guard resigned, isEntered else { return resigned }
+        if !isCanvasTextBox {
             isEntered = false
             onExit?()
+            return resigned
+        }
+        // A picture book box stays entered while a format control (the font
+        // size field, a menu, the colour panel) takes focus, so the change
+        // lands on its text. Focus moving to other content — the page list,
+        // the notes, another editor — ends the edit, or the box stayed
+        // outlined and the font controls kept pointing at it. The new first
+        // responder isn't known until the switch completes.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isEntered, let window = self.window,
+                  window.firstResponder !== self,
+                  Self.endsCanvasEditing(window.firstResponder)
+            else { return }
+            self.isEntered = false
+            self.onExit?()
         }
         return resigned
+    }
+
+    /// Whether focus moving to `responder` should end editing a picture book
+    /// text box: true for another text editor or a list, false for a format
+    /// control's field editor or a button.
+    static func endsCanvasEditing(_ responder: NSResponder?) -> Bool {
+        if let text = responder as? NSTextView {
+            return !text.isFieldEditor
+        }
+        return responder is NSTableView
     }
 
     override func didChangeText() {
@@ -279,6 +324,14 @@ final class SidebarTextView: NSTextView, NSTextFieldDelegate {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if isCanvasTextBox {
+            super.draw(dirtyRect)
+            if isEntered || string.isEmpty {
+                NSColor.controlAccentColor.withAlphaComponent(0.65).setStroke()
+                NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5)).stroke()
+            }
+            return
+        }
         let box = bounds
         let path = NSBezierPath(
             roundedRect: box.insetBy(dx: SidebarStyle.borderWidth / 2, dy: SidebarStyle.borderWidth / 2),

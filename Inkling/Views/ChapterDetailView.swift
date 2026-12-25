@@ -35,24 +35,17 @@ struct ChapterDetailView: View {
     @AppStorage("sidePanelMode") private var sidePanelMode = SidePanelMode.notes
     @AppStorage("typewriterScrolling") private var typewriterScrolling = true
 
+    private var isPictureBook: Bool { project.kind == .pictureBook }
+
     var body: some View {
         VStack(spacing: 0) {
-            ChapterTitleField(
-                text: chapter.title ?? "",
-                storedText: { chapter.title ?? "" },
-                onEdit: { title, startsNewEdit in
-                    renameChapter(chapter, to: title, startingUndoStep: startsNewEdit)
-                },
-                onFinish: { controller.focusText() },
-                wantsFocus: commands.chapterAwaitingTitle == chapter.objectID,
-                didTakeFocus: { commands.chapterAwaitingTitle = nil }
-            )
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
-                .padding(.bottom, 8)
-
+            if isPictureBook {
+                pictureBookTools
+            } else {
+                chapterTitleField
+            }
             HStack(spacing: 12) {
-                FormatToolbar(controller: controller)
+                FormatToolbar(controller: controller, isPictureBook: isPictureBook)
                 Spacer()
                 Button { typewriterScrolling.toggle() } label: {
                     Image(systemName: "align.vertical.center.fill")
@@ -86,6 +79,7 @@ struct ChapterDetailView: View {
                     documentID: chapter.objectID,
                     controller: controller,
                     presentation: .paged,
+                    pageLayout: isPictureBook ? .pictureBook : .letter,
                     onTextChange: { statistics.update(chapter, text: $0) },
                     onPageCountChange: { laidOutPageCount = $0; statistics.updatePageCount(chapter, pages: $0) },
                     onCaretChange: onCaretChange,
@@ -125,14 +119,21 @@ struct ChapterDetailView: View {
             let words = statistics.wordCount(for: chapter)
             HStack {
                 Spacer()
-                Text("\(words) words · \(laidOutPageCount) \(laidOutPageCount == 1 ? "page" : "pages")")
+                if isPictureBook && laidOutPageCount > 1 {
+                    Label("Page overflows", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .tooltip("Move or resize content to fit before printing.")
+                }
+                Text(isPictureBook
+                     ? "\(words) words"
+                     : "\(words) words · \(laidOutPageCount) \(laidOutPageCount == 1 ? "page" : "pages")")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(.bar)
-            .tooltip("Pages shown in the editor; every chapter begins on a new page.")
+            .tooltip(isPictureBook ? "Page contents must fit the square trim size." : "Pages shown in the editor; every chapter begins on a new page.")
         }
         .onAppear { applyPendingJump() }
         .onChange(of: chapter) { applyPendingJump() }
@@ -140,6 +141,51 @@ struct ChapterDetailView: View {
         .onChange(of: project.bodyFontFamily, initial: true) { _, newValue in
             controller.fontFamilyName = newValue
         }
+    }
+
+    private var pictureBookTools: some View {
+        HStack(spacing: 12) {
+            Button {
+                controller.insertSidebar()
+            } label: {
+                Label("Insert Text Box", systemImage: "plus")
+            }
+            .buttonStyle(.bordered)
+            .tooltip("Insert Text Box (⇧⌘T)")
+
+            Button {
+                controller.chooseImage()
+            } label: {
+                Label("Insert Image", systemImage: "photo")
+            }
+            .buttonStyle(.bordered)
+
+            Menu("Arrange") {
+                Button("Bring Forward") { controller.moveCanvasLayer(forward: true) }
+                Button("Send Backward") { controller.moveCanvasLayer(forward: false) }
+            }
+            .fixedSize()
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 8)
+    }
+
+    private var chapterTitleField: some View {
+        ChapterTitleField(
+            text: chapter.title ?? "",
+            storedText: { chapter.title ?? "" },
+            onEdit: { title, startsNewEdit in
+                renameChapter(chapter, to: title, startingUndoStep: startsNewEdit)
+            },
+            onFinish: { controller.focusText() },
+            wantsFocus: commands.chapterAwaitingTitle == chapter.objectID,
+            didTakeFocus: { commands.chapterAwaitingTitle = nil }
+        )
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 8)
     }
 
     /// If the outline requested a jump into this chapter, scroll to it once the

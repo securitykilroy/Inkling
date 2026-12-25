@@ -259,7 +259,7 @@ struct MinimalZipReader {
 
     /// A 64-bit ZIP field narrowed to `Int`, rejecting anything that couldn't
     /// address this archive anyway. Keeps a hostile value from wrapping.
-    private static func safeInt(_ value: UInt64) -> Int? {
+    nonisolated private static func safeInt(_ value: UInt64) -> Int? {
         value <= UInt64(Int.max) ? Int(value) : nil
     }
 

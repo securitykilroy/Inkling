@@ -19,14 +19,14 @@ final class ProjectViewModel: ObservableObject {
     let context: NSManagedObjectContext
     @Published private(set) var project: Project
 
-    init(context: NSManagedObjectContext) {
+    init(context: NSManagedObjectContext, newProjectKind: ProjectKind = .manuscript) {
         self.context = context
-        self.project = Self.fetchOrCreateProject(in: context)
+        self.project = Self.fetchOrCreateProject(in: context, kind: newProjectKind)
     }
 
     /// There is exactly one Project per store. Fetch it, or create it on a
     /// brand-new document (which marks the document dirty so it autosaves).
-    private static func fetchOrCreateProject(in context: NSManagedObjectContext) -> Project {
+    private static func fetchOrCreateProject(in context: NSManagedObjectContext, kind: ProjectKind) -> Project {
         let request = Project.fetchRequest()
         request.fetchLimit = 1
         if let existing = try? context.fetch(request).first {
@@ -43,6 +43,14 @@ final class ProjectViewModel: ObservableObject {
         project.id = UUID()
         project.title = "Untitled Project"
         project.createdAt = Date()
+        if kind == .pictureBook {
+            project.kind = kind
+            let page = Chapter(context: context)
+            page.id = UUID()
+            page.title = ""
+            page.createdAt = Date()
+            page.project = project
+        }
         context.processPendingChanges()
         undoManager?.enableUndoRegistration()
         return project
@@ -61,6 +69,20 @@ final class ProjectViewModel: ObservableObject {
         return chapter
     }
 
+    func insertPage(after current: Chapter?) -> Chapter {
+        let pages = project.orderedChapters
+        let nextIndex = current.flatMap { pages.firstIndex(of: $0) }.map { $0 + 1 } ?? pages.count
+        let page = addChapter(title: "")
+        var reordered = pages
+        reordered.insert(page, at: nextIndex)
+        for (index, entry) in reordered.enumerated() where entry.sortIndex != Int64(index) {
+            entry.sortIndex = Int64(index)
+        }
+        context.processPendingChanges()
+        context.undoManager?.setActionName("Insert Page Break")
+        return page
+    }
+
     /// Deletes a single chapter.
     func deleteChapter(_ chapter: Chapter) {
         context.delete(chapter)
@@ -70,7 +92,8 @@ final class ProjectViewModel: ObservableObject {
     /// Deletes several chapters at once.
     func deleteChapters(_ chapters: [Chapter]) {
         chapters.forEach { context.delete($0) }
-        context.undoManager?.setActionName(chapters.count == 1 ? "Delete Chapter" : "Delete Chapters")
+        let unit = project.kind == .pictureBook ? "Page" : "Chapter"
+        context.undoManager?.setActionName("Delete " + unit + (chapters.count == 1 ? "" : "s"))
         objectWillChange.send()
     }
 

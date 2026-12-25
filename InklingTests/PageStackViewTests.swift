@@ -94,9 +94,8 @@ struct PageStackViewTests {
         let stack = Self.makeStack(paragraphs: 200)
         let layout = PagedEditorLayout.letter
 
-        #expect(
-            abs(stack.frame.height - layout.documentHeight(forPageCount: stack.pageCount)) < 0.5
-        )
+        let expectedHeight = PageStackView.canvasPadding + layout.documentHeight(forPageCount: stack.pageCount)
+        #expect(abs(stack.frame.height - expectedHeight) < 0.5)
     }
 
     // MARK: - Selection: the actual gate
@@ -305,6 +304,91 @@ struct PageStackViewTests {
 
         #expect(abs(second.minY - first.maxY - layout.pageGap) < 0.5)
         #expect(first.size == layout.paperSize)
+    }
+
+    @Test func bothPaperSizesHaveCanvasAboveTheFirstPage() {
+        for layout in [PagedEditorLayout.letter, .pictureBook] {
+            let stack = PageStackView(pageLayout: layout)
+            stack.setAttributedString(Self.filler(paragraphs: 200))
+            let first = stack.paperFrame(forPage: 0)
+            let second = stack.paperFrame(forPage: 1)
+
+            #expect(first.minY == PageStackView.canvasPadding)
+            #expect(stack.pageViews.first?.frame == first)
+            #expect(stack.targetPage(forStackY: second.minY - 1) == 0)
+            #expect(stack.targetPage(forStackY: second.minY) == 1)
+        }
+    }
+
+    @Test func pictureBookTextLivesInBoxesAndLayerOrderSurvivesEncoding() throws {
+        let stack = PageStackView(pageLayout: .pictureBook)
+        let page = try #require(stack.pageViews.first)
+        let image = NSImage(size: NSSize(width: 275, height: 275), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+        let controller = RichTextController()
+        controller.textView = page
+        controller.insertImage(image)
+        stack.prepareFloatingImages()
+        stack.insertSidebar()
+
+        let box = try #require(stack.enteredSidebarTextView)
+        let id = try #require(stack.sidebarViews.first?.key)
+        box.textStorage?.setAttributedString(NSAttributedString(string: "Picture book text"))
+        box.didChangeText()
+        stack.rebuildFloatingImageLayout()
+
+        #expect(!page.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "Free text"))
+        #expect(page.textContainer?.exclusionPaths.isEmpty == true)
+        let rect = try #require(stack.sidebarViewRect(id)?.rect)
+        let overlap = NSPoint(x: rect.midX, y: rect.midY)
+        #expect(page.floatingImage(at: overlap) != nil)
+        #expect(stack.sidebarID(at: overlap, in: page) == id)
+
+        stack.moveCanvasLayer(forward: false)
+        #expect(stack.sidebarID(at: overlap, in: page) == nil)
+        let decoded = try #require(RichTextCodec.decode(RichTextCodec.encode(stack.storage)))
+        let sidebar = try #require(decoded.attribute(.attachment, at: 0, effectiveRange: nil) as? SidebarAttachment)
+        #expect(RichTextCodec.decode(sidebar.contentData)?.string == "Picture book text")
+        #expect(decoded.attribute(.attachment, at: 1, effectiveRange: nil) is NSTextAttachment)
+    }
+
+    @Test func pictureBookFontControlsPreserveTraitsAndSavePointSize() throws {
+        let stack = PageStackView(pageLayout: .pictureBook)
+        let controller = RichTextController()
+        controller.textView = stack.pageViews.first
+        stack.insertSidebar()
+
+        let box = try #require(stack.enteredSidebarTextView)
+        let content = NSAttributedString(
+            string: "Story",
+            attributes: [.font: NSFont.boldSystemFont(ofSize: 12)]
+        )
+        box.textStorage?.setAttributedString(content)
+        box.setSelectedRange(NSRange(location: 0, length: content.length))
+
+        controller.setCanvasFontFamily("Helvetica")
+        controller.setCanvasFontSize(28.5)
+        controller.setCanvasTextColor(.white)
+
+        let anchor = try #require(stack.storage.attribute(.attachment, at: 0, effectiveRange: nil) as? SidebarAttachment)
+        let decoded = try #require(RichTextCodec.decode(anchor.contentData))
+        let font = try #require(decoded.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        #expect(font.familyName == "Helvetica")
+        #expect(font.pointSize == 28.5)
+        #expect(font.fontDescriptor.symbolicTraits.contains(.bold))
+        let color = try #require(decoded.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+        let rgb = try #require(color.usingColorSpace(.sRGB))
+        #expect(rgb.redComponent > 0.99 && rgb.greenComponent > 0.99 && rgb.blueComponent > 0.99)
+
+        box.setSelectedRange(NSRange(location: content.length, length: 0))
+        controller.setCanvasFontSize(32)
+        controller.setCanvasTextColor(.black)
+        #expect((box.typingAttributes[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB)?.redComponent == 0)
+        #expect((box.typingAttributes[.font] as? NSFont)?.pointSize == 32)
+        #expect((box.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize == 28.5)
     }
 
     @Test func paperIsInsetFromTheCanvasEdgeOnBothSides() {
@@ -1202,6 +1286,98 @@ struct PageStackViewTests {
         #expect(abs(handles[.topLeft]!.midY - selected.rect.minY) < 0.5)
         #expect(abs(handles[.bottomRight]!.midX - selected.rect.maxX) < 0.5)
         #expect(abs(handles[.bottomRight]!.midY - selected.rect.maxY) < 0.5)
+    }
+
+    @Test func aPictureBookImageRotationRoundTripsAndMatchesPrintGeometry() throws {
+        let layout = PagedEditorLayout.pictureBook
+        let stack = PageStackView(pageLayout: layout)
+        let page = try #require(stack.pageViews.first)
+        let image = NSImage(size: NSSize(width: 240, height: 120), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+        let controller = RichTextController()
+        controller.textView = page
+        controller.insertImage(image)
+        stack.prepareFloatingImages()
+        stack.selectImage(at: 0, in: page)
+
+        let undo = stack.sharedUndoManager
+        if undo.groupingLevel > 0 { undo.endUndoGrouping() }
+        undo.beginUndoGrouping()
+        stack.rotateImage(at: 0, to: 36)
+        undo.endUndoGrouping()
+        let rotated = try #require(stack.selectedImageRect(in: page))
+        #expect(rotated.height > 120)
+        #expect(page.floatingImage(at: NSPoint(x: rotated.minX + 1, y: rotated.minY + 1)) == nil)
+        #expect(page.floatingImage(at: NSPoint(x: rotated.midX, y: rotated.midY))?.location == 0)
+
+        let data = RichTextCodec.encode(stack.storage)
+        let decoded = try #require(RichTextCodec.decode(data))
+        #expect(decoded.attribute(.inklingImageRotation, at: 0, effectiveRange: nil) as? Double == 36)
+        let printJob = try ManuscriptPrinter.pictureBookPrintOperation(
+            pages: [PrintableChapter(title: nil, bodyData: data)],
+            jobTitle: "Rotation", printInfo: NSPrintInfo.shared
+        )
+        let printView = try #require(printJob.view as? ManuscriptPrintView)
+        let footprint = try #require(printView.floatingImageFootprints(onPage: 1).first)
+        #expect(abs(footprint.width - rotated.width) < 0.5)
+        #expect(abs(footprint.height - rotated.height) < 0.5)
+        #expect(abs(footprint.minX + layout.leftMargin - rotated.minX) < 0.5)
+        #expect(abs(footprint.minY + layout.topMargin - rotated.minY) < 0.5)
+
+        undo.undo()
+        #expect(stack.floatingAttachment(at: 0)?.rotationDegrees == 0)
+        undo.redo()
+        #expect(stack.floatingAttachment(at: 0)?.rotationDegrees == 36)
+    }
+
+    @Test func pictureBookZoomToFitAccountsForViewportHeight() {
+        #expect(PagedEditorScrollView.pictureBookFit(widthFit: 1, availableHeight: 320, sheetHeight: 640) == 0.5)
+        #expect(PagedEditorScrollView.pictureBookFit(widthFit: 0.4, availableHeight: 320, sheetHeight: 640) == 0.4)
+    }
+
+    @Test func aPictureBookImageAtThePaperEdgesCanBeResizedInward() throws {
+        let layout = PagedEditorLayout.pictureBook
+        let stack = PageStackView(pageLayout: layout)
+        let page = try #require(stack.pageViews.first)
+        let image = NSImage(size: NSSize(width: 600, height: 450), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+        let controller = RichTextController()
+        controller.textView = page
+        controller.insertImage(image)
+        stack.prepareFloatingImages()
+        let attachment = try #require(stack.floatingAttachment(at: 0))
+        stack.setImageSize(NSSize(width: layout.paperSize.width, height: layout.paperSize.width * 3 / 4), at: 0)
+        stack.selectImage(at: 0, in: page)
+
+        let rect = try #require(stack.selectedImageRect(in: page))
+        #expect(rect.minX == page.bounds.minX)
+        #expect(rect.maxX == page.bounds.maxX)
+        let handles = stack.handleRects(for: rect)
+        #expect(handles.allSatisfy { page.bounds.contains($0.1) })
+        #expect(handles.count == 8)
+        let handle = try #require(handles.first { $0.0 == .right }?.1)
+        let press = NSPoint(x: handle.midX, y: handle.midY)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: page.convert(press, to: nil), modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        page.mouseDown(with: down)
+        let drag = NSPoint(x: press.x - 72, y: press.y + 100)
+        page.mouseDragged(with: Self.dragEvent(drag, in: page))
+        #expect(stack.endImageResize())
+        #expect(abs(attachment.displaySize.width - (rect.width - 72)) < 0.01)
+
+        stack.applyImageSettings(caption: "", followsText: false, width: 288, to: attachment)
+        #expect(abs(attachment.displaySize.width - 288) < 0.01)
+        #expect(abs(attachment.displaySize.height - 216) < 0.01)
+        stack.halveSelectedImage(nil)
+        #expect(abs(attachment.displaySize.width - 144) < 0.01)
     }
 
     @Test func draggingTheBottomRightHandleOutwardGrowsTheImage() throws {

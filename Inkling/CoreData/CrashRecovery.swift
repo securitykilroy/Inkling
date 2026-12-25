@@ -30,19 +30,19 @@ enum CrashRecovery {
     /// Where safety copies live. Inside the sandbox container, so no
     /// file-access entitlement is needed and nothing appears beside the
     /// writer's own files.
-    static var directory: URL {
+    nonisolated static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Inkling/Recovery", isDirectory: true)
     }
 
     /// The store type every safety copy is written in — the same XML store a
     /// saved `.inkling` file uses, so a copy opens like any other project.
-    static let storeType = NSXMLStoreType
+    nonisolated static let storeType = NSXMLStoreType
 
     // Store-metadata keys describing what a safety copy is a copy of.
-    static let displayNameKey = "InklingRecoveryDisplayName"
-    static let originalPathKey = "InklingRecoveryOriginalPath"
-    static let snapshotDateKey = "InklingRecoverySnapshotDate"
+    nonisolated static let displayNameKey = "InklingRecoveryDisplayName"
+    nonisolated static let originalPathKey = "InklingRecoveryOriginalPath"
+    nonisolated static let snapshotDateKey = "InklingRecoverySnapshotDate"
 
     /// A safety copy found on disk.
     struct Entry: Equatable {
@@ -83,7 +83,7 @@ enum CrashRecovery {
 
     /// Everything in a context, copied out as plain values so it can be
     /// written off the main thread while the writer keeps typing.
-    struct Snapshot: @unchecked Sendable {
+    nonisolated struct Snapshot: @unchecked Sendable {
         struct Object {
             let entityName: String
             let attributes: [String: Any]

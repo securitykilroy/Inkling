@@ -35,17 +35,17 @@ enum SidebarStyle {
     static let cornerRadius: CGFloat = 6
     static let borderWidth: CGFloat = 1.5
 
-    static let defaultWidth: CGFloat = 220
+    nonisolated static let defaultWidth: CGFloat = 220
     static let minWidth: CGFloat = 130
 
     /// Typography inside the box. Deliberately its own size rather than the
     /// body's — a 220pt column reads badly at manuscript size — and the single
     /// source of truth for both typing in the box and text moved into one.
-    static let contentFontSize: CGFloat = 12
-    static var contentFont: NSFont { .systemFont(ofSize: contentFontSize) }
+    nonisolated static let contentFontSize: CGFloat = 12
+    nonisolated static var contentFont: NSFont { .systemFont(ofSize: contentFontSize) }
     /// Fallback text height for a brand-new, empty box before its child view has
     /// measured real content.
-    static let minContentHeight: CGFloat = 20
+    nonisolated static let minContentHeight: CGFloat = 20
 
     /// Width available to the sidebar's text inside its padding.
     static func textWidth(forBoxWidth width: CGFloat) -> CGFloat {
@@ -173,11 +173,18 @@ final class SidebarAttachment: NSTextAttachment {
     /// re-measures. Kept current by `PageStackView` as the box's text changes.
     var contentHeight: CGFloat
 
-    nonisolated init(contentData: Data?, width: CGFloat, position: FloatingImagePosition?, contentHeight: CGFloat) {
+    nonisolated init(
+        contentData: Data?,
+        width: CGFloat,
+        position: FloatingImagePosition?,
+        contentHeight: CGFloat,
+        title: String = ""
+    ) {
         self.contentData = contentData
         self.width = width
         self.position = position
         self.contentHeight = contentHeight
+        self.title = title
         super.init(data: nil, ofType: nil)
         // A 1×1 transparent image collapsed to 0.1pt makes the in-flow anchor
         // invisible: with an image set, TextKit sizes/draws the image (nothing)

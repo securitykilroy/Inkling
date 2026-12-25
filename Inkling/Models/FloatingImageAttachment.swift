@@ -14,6 +14,7 @@ extension NSAttributedString.Key {
     /// that builds `FloatingImageAttachment`s (the editor and the printer). This
     /// attribute lives only in memory — it is never serialized into RTFD.
     nonisolated static let inklingFloatingImagePosition = NSAttributedString.Key("inklingFloatingImagePosition")
+    nonisolated static let inklingImageRotation = NSAttributedString.Key("inklingImageRotation")
     nonisolated static let inklingImportedImagePlacementHint = NSAttributedString.Key("inklingImportedImagePlacementHint")
 }
 
@@ -27,6 +28,7 @@ final class FloatingImageAttachment: NSTextAttachment {
     var importedPlacementHint: ImportedImagePlacementHint?
     /// Plain text shown beneath the image; nil for none. See `ImageCaption`.
     var caption: String?
+    var rotationDegrees: Double = 0
 
     /// On-screen pixels per point the display copy is rendered at: Retina's 2×
     /// with headroom for zooming in past 100%.
@@ -78,7 +80,7 @@ final class FloatingImageAttachment: NSTextAttachment {
 
     /// The original, full-resolution image, for printing and export. Decoded
     /// on demand and not cached: it is large and rarely needed.
-    var fullImage: NSImage? {
+    nonisolated var fullImage: NSImage? {
         contents.flatMap(NSImage.init(data:))
     }
 

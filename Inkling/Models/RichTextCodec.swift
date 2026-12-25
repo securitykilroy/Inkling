@@ -39,7 +39,7 @@ enum RichTextCodec {
         return style
     }
 
-    private struct AttachmentSizeRecord: Codable {
+    nonisolated private struct AttachmentSizeRecord: Codable {
         var location: Int
         let width: Double
         let height: Double
@@ -53,12 +53,13 @@ enum RichTextCodec {
         // Optional so older sidecars decode; an older app reading a newer
         // sidecar ignores it (and would drop the caption if it saved).
         var caption: String?
+        var rotationDegrees: Double?
     }
 
     /// A callout run: the paragraph range it covers and its kind. RTF can't
     /// carry the `.inklingCallout` attribute, so it rides in the sidecar and is
     /// re-applied (with its canonical styling) on decode.
-    private struct CalloutRecord: Codable {
+    nonisolated private struct CalloutRecord: Codable {
         var location: Int
         var length: Int
         let kind: String
@@ -67,7 +68,7 @@ enum RichTextCodec {
     /// A floating margin sidebar: its anchor location, box geometry, and content
     /// (RTF). The anchor character survives in the RTFD stream (the attachment
     /// carries a file wrapper); this record restores it to a full `SidebarAttachment`.
-    private struct SidebarRecord: Codable {
+    nonisolated private struct SidebarRecord: Codable {
         var location: Int
         let width: Double
         let contentHeight: Double
@@ -298,9 +299,9 @@ enum RichTextCodec {
                 contentData: record.content,
                 width: width,
                 position: position,
-                contentHeight: contentHeight
+                contentHeight: contentHeight,
+                title: record.title ?? ""
             )
-            sidebar.title = record.title ?? ""
 
             let anchored = record.location >= 0 && record.location < attributedString.length
                 && attributedString.attribute(.attachment, at: record.location, effectiveRange: nil)
@@ -325,7 +326,7 @@ enum RichTextCodec {
                     at: min(location, attributedString.length - 1), effectiveRange: nil
                 )
                 for key in [NSAttributedString.Key.attachment, .inklingFloatingImagePosition,
-                            .inklingImportedImagePlacementHint, .inklingImageCaption] {
+                            .inklingImportedImagePlacementHint, .inklingImageCaption, .inklingImageRotation] {
                     attributes[key] = nil
                 }
                 anchor.addAttributes(attributes, range: NSRange(location: 0, length: anchor.length))
@@ -577,6 +578,10 @@ enum RichTextCodec {
                     at: range.location,
                     effectiveRange: nil
                 ) as? String
+            let rotation = ImageRotation.normalized(
+                (attachment as? FloatingImageAttachment)?.rotationDegrees
+                    ?? attributedString.attribute(.inklingImageRotation, at: range.location, effectiveRange: nil) as? Double
+            )
             records.append(AttachmentSizeRecord(
                 location: range.location,
                 width: size.width,
@@ -585,7 +590,8 @@ enum RichTextCodec {
                 originX: position.map { Double($0.origin.x) },
                 originY: position.map { Double($0.origin.y) },
                 importedPlacementHint: position == nil ? importedPlacementHint?.withFiniteOffsets : nil,
-                caption: ImageCaption.normalized(caption)
+                caption: ImageCaption.normalized(caption),
+                rotationDegrees: rotation == 0 ? nil : rotation
             ))
         }
         return records
@@ -635,6 +641,14 @@ enum RichTextCodec {
                 attributedString.addAttribute(
                     .inklingImageCaption,
                     value: caption,
+                    range: NSRange(location: record.location, length: 1)
+                )
+            }
+
+            let rotation = ImageRotation.normalized(record.rotationDegrees)
+            if rotation != 0 {
+                attributedString.addAttribute(
+                    .inklingImageRotation, value: rotation,
                     range: NSRange(location: record.location, length: 1)
                 )
             }

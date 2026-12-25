@@ -68,6 +68,7 @@ enum ManuscriptPrinter {
         subtitle: String = "",
         author: String = "",
         includeTitlePage: Bool = false,
+        pageNumberPosition: PageNumberPosition = .bottomCenter,
         printInfo: NSPrintInfo
     ) -> NSPrintOperation {
         let info = printInfo.copy() as! NSPrintInfo
@@ -89,10 +90,62 @@ enum ManuscriptPrinter {
             bookTitle: bookTitle,
             subtitle: subtitle,
             author: author,
-            includeTitlePage: includeTitlePage
+            includeTitlePage: includeTitlePage,
+            pageNumberPosition: pageNumberPosition
         )
         let operation = NSPrintOperation(view: view, printInfo: info)
         operation.jobTitle = jobTitle
+        return operation
+    }
+
+    static func pictureBookPrintOperation(
+        pages: [PrintableChapter],
+        jobTitle: String,
+        printInfo: NSPrintInfo,
+        firstPageNumber: Int = 1,
+        pageNumberPosition: PageNumberPosition = .bottomCenter
+    ) throws -> NSPrintOperation {
+        try PrintableChapter.validateReadable(pages)
+        let layout = PagedEditorLayout.pictureBook
+        let info = printInfo.copy() as! NSPrintInfo
+        info.orientation = .portrait
+        info.paperSize = layout.paperSize
+        info.scalingFactor = 1
+        info.topMargin = 0
+        info.bottomMargin = 0
+        info.leftMargin = 0
+        info.rightMargin = 0
+        // The square sheet is the default paper, but few printers stock it:
+        // on any other paper the page prints centred, at full size unless
+        // the person scales it down to fit.
+        info.isHorizontallyCentered = true
+        info.isVerticallyCentered = true
+        info.horizontalPagination = .clip
+        info.verticalPagination = .clip
+
+        let view = ManuscriptPrintView(
+            chapters: pages.isEmpty ? [PrintableChapter(title: nil, bodyData: nil)] : pages,
+            pageSize: NSSize(width: layout.contentWidth, height: layout.contentHeight),
+            leftMargin: layout.leftMargin,
+            topMargin: layout.topMargin,
+            preserveTextColors: true,
+            canvasPaperSize: layout.paperSize,
+            pageNumberPosition: pageNumberPosition,
+            firstPageNumber: firstPageNumber
+        )
+        if let index = view.firstOverflowingChapterIndex {
+            throw NSError(
+                domain: "Inkling.PictureBookPrinting",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Page \(firstPageNumber + index) does not fit.",
+                    NSLocalizedRecoverySuggestionErrorKey: "Move or resize some of its content before printing."
+                ]
+            )
+        }
+        let operation = NSPrintOperation(view: view, printInfo: info)
+        operation.jobTitle = jobTitle
+        operation.printPanel.options.insert([.showsPaperSize, .showsScaling])
         return operation
     }
 
@@ -100,15 +153,17 @@ enum ManuscriptPrinter {
     /// prepended — authors put their own heading at the top of the body, and the
     /// title still appears in the recto running head. Text is forced to black so
     /// default adaptive colors don't print invisibly on white paper.
-    static func attributedString(for chapter: PrintableChapter) -> NSAttributedString {
+    static func attributedString(for chapter: PrintableChapter, preserveTextColors: Bool = false) -> NSAttributedString {
         let result = NSMutableAttributedString()
 
         if let body = try? chapter.decodedBody() {
             result.append(body)
         }
 
-        result.addAttribute(.foregroundColor, value: NSColor.black,
-                            range: NSRange(location: 0, length: result.length))
+        if !preserveTextColors {
+            result.addAttribute(.foregroundColor, value: NSColor.black,
+                                range: NSRange(location: 0, length: result.length))
+        }
         return result
     }
 }
@@ -132,6 +187,18 @@ enum ManuscriptRunningHead {
     }
 
     static func folioText(page: Int) -> String { "\(page)" }
+
+    /// Where the page number sits for `position` on printed page `page`.
+    /// Outside corners use the running head's own parity rule, so number and
+    /// head share a side: a title page shifts physical pages, not numbers.
+    static func folioAlignment(position: PageNumberPosition, page: Int) -> NSTextAlignment {
+        switch position {
+        case .hidden, .bottomCenter: .center
+        case .bottomLeft: .left
+        case .bottomRight: .right
+        case .bottomOutside: headAlignment(page: page)
+        }
+    }
 
     /// Verso (even) heads hug the left edge; recto (odd) heads hug the right.
     static func headAlignment(page: Int) -> NSTextAlignment {
@@ -190,14 +257,17 @@ final class ManuscriptPrintView: NSView {
     }
 
     private struct PlacedImage {
+        let order: Int
         let contentRect: NSRect
         let image: NSImage
+        let rotationDegrees: Double
         var caption: String?
         var captionFont: NSFont?
         var captionHeight: CGFloat = 0
     }
 
     private struct PlacedSidebar {
+        let order: Int
         let contentRect: NSRect
         let content: NSAttributedString
         let title: String
@@ -207,16 +277,21 @@ final class ManuscriptPrintView: NSView {
         let chapterIndex: Int
         let textContainer: NSTextContainer
         let glyphRange: NSRange
+        var droppedExclusions = false
         var images: [PlacedImage] = []
         var sidebars: [PlacedSidebar] = []
     }
 
     private let pageSize: NSSize
+    private let canvasPaperSize: NSSize?
+    private var sheetSize: NSSize { canvasPaperSize ?? pageSize }
     private let leftMargin: CGFloat
     private let topMargin: CGFloat
     private let bookTitle: String
     private let chapterTitles: [String]
     private let titlePage: NSAttributedString?
+    private let pageNumberPosition: PageNumberPosition
+    private let firstPageNumber: Int
     private var layouts: [ChapterLayout] = []
     private var pages: [PageLayout] = []
     /// Each image attachment's full-resolution image, read once from its bytes.
@@ -238,12 +313,9 @@ final class ManuscriptPrintView: NSView {
         let bodyPage = physicalPage - titlePageCount
         guard bodyPage >= 1, pages.indices.contains(bodyPage - 1) else { return [] }
         return pages[bodyPage - 1].images.map { image in
-            NSRect(
-                x: image.contentRect.minX,
-                y: image.contentRect.minY,
-                width: image.contentRect.width,
-                height: image.contentRect.height + image.captionHeight
-            )
+            var footprint = ImageRotation.bounds(of: image.contentRect, degrees: image.rotationDegrees)
+            footprint.size.height += image.captionHeight
+            return footprint
         }
     }
 
@@ -303,12 +375,19 @@ final class ManuscriptPrintView: NSView {
         bookTitle: String = "",
         subtitle: String = "",
         author: String = "",
-        includeTitlePage: Bool = false
+        includeTitlePage: Bool = false,
+        preserveTextColors: Bool = false,
+        canvasPaperSize: NSSize? = nil,
+        pageNumberPosition: PageNumberPosition = .bottomCenter,
+        firstPageNumber: Int = 1
     ) {
         self.pageSize = pageSize
+        self.canvasPaperSize = canvasPaperSize
         self.leftMargin = leftMargin
         self.topMargin = topMargin
         self.bookTitle = bookTitle
+        self.pageNumberPosition = pageNumberPosition
+        self.firstPageNumber = firstPageNumber
         self.chapterTitles = chapters.map {
             ($0.title?.isEmpty == false) ? $0.title! : "Untitled Chapter"
         }
@@ -319,8 +398,8 @@ final class ManuscriptPrintView: NSView {
             self.titlePage = nil
         }
         super.init(frame: NSRect(origin: .zero, size: pageSize))
-        buildLayouts(chapters)
-        frame = NSRect(x: 0, y: 0, width: pageSize.width, height: pageSize.height * CGFloat(pageCount))
+        buildLayouts(chapters, preserveTextColors: preserveTextColors)
+        frame = NSRect(x: 0, y: 0, width: sheetSize.width, height: sheetSize.height * CGFloat(pageCount))
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -336,9 +415,25 @@ final class ManuscriptPrintView: NSView {
     /// falls on (using only the positioned images' exclusions, since those are
     /// known upfront and can shift surrounding text), and the second lays out
     /// the chapter for real with every image's page already known.
-    private func buildLayouts(_ chapters: [PrintableChapter]) {
+    var firstOverflowingChapterIndex: Int? {
+        var seenChapters: Set<Int> = []
+        for page in pages {
+            let chapter = page.chapterIndex
+            if let canvasPaperSize {
+                let sheet = NSRect(x: -leftMargin, y: -topMargin, width: canvasPaperSize.width, height: canvasPaperSize.height)
+                if page.sidebars.contains(where: { !sheet.contains($0.contentRect) }) { return chapter }
+            }
+            if page.droppedExclusions || !seenChapters.insert(chapter).inserted
+                || NSMaxRange(page.glyphRange) < layouts[chapter].layoutManager.numberOfGlyphs {
+                return chapter
+            }
+        }
+        return nil
+    }
+
+    private func buildLayouts(_ chapters: [PrintableChapter], preserveTextColors: Bool) {
         for chapter in chapters {
-            let baseText = ManuscriptPrinter.attributedString(for: chapter)
+            let baseText = ManuscriptPrinter.attributedString(for: chapter, preserveTextColors: preserveTextColors)
             let chapterIndex = layouts.count
 
             // Record each attachment's real display size before collapsing its
@@ -357,7 +452,7 @@ final class ManuscriptPrintView: NSView {
                 // size it never fitted (a chapter printed before it was
                 // opened, a Word extent wider than this text area) printed
                 // past the paper's edge.
-                let size = FloatingImagePlacement.fittedSize(stored, within: pageSize) { width in
+                let size = FloatingImagePlacement.fittedSize(stored, within: sheetSize) { width in
                     Self.captionHeight(at: range.location, in: baseText, width: width)
                 }
                 guard size.width > 0, size.height > 0 else { return }
@@ -419,6 +514,8 @@ final class ManuscriptPrintView: NSView {
     }
 
     private struct FloatingPlacement {
+        var order = 0
+        var rotationDegrees: Double = 0
         let page: Int
         let contentRect: NSRect
         let image: NSImage
@@ -466,12 +563,13 @@ final class ManuscriptPrintView: NSView {
         at location: Int,
         in text: NSAttributedString
     ) -> FloatingPlacement {
-        guard let (caption, font) = caption(at: location, in: text) else { return placement }
         var placement = placement
+        placement.order = location
+        guard let (caption, font) = caption(at: location, in: text) else { return placement }
         placement.caption = caption
         placement.captionFont = font
         placement.captionHeight = ImageCaption.height(
-            of: caption, width: placement.contentRect.width, font: font
+            of: caption, width: ImageRotation.bounds(of: placement.contentRect, degrees: placement.rotationDegrees).width, font: font
         )
         return placement
     }
@@ -537,11 +635,14 @@ final class ManuscriptPrintView: NSView {
                 paperSize: pageSize
             )
             let contentRect = NSRect(
-                origin: clampedContentOrigin,
+                origin: canvasPaperSize == nil ? clampedContentOrigin : contentOrigin,
                 size: size
             )
+            let rotation = canvasPaperSize == nil ? 0 : ImageRotation.normalized(
+                text.attribute(.inklingImageRotation, at: range.location, effectiveRange: nil) as? Double
+            )
             placements.append(Self.withCaption(
-                FloatingPlacement(page: savedPosition.page, contentRect: contentRect, image: image),
+                FloatingPlacement(rotationDegrees: rotation, page: savedPosition.page, contentRect: contentRect, image: image),
                 at: range.location,
                 in: text
             ))
@@ -555,15 +656,17 @@ final class ManuscriptPrintView: NSView {
         var byPage: [Int: [PlacedSidebar]] = [:]
         text.enumerateAttribute(
             .attachment, in: NSRange(location: 0, length: text.length)
-        ) { value, _, _ in
+        ) { value, range, _ in
             guard let sidebar = value as? SidebarAttachment else { return }
             let page: Int
             let contentRect: NSRect
+            var size = sidebar.displaySize
+            if canvasPaperSize != nil { size.height -= SidebarStyle.headerHeight }
             if let position = sidebar.position {
                 page = position.page
                 contentRect = FloatingImagePlacement.contentRect(
                     origin: position.origin,
-                    imageSize: sidebar.displaySize,
+                    imageSize: size,
                     leftMargin: leftMargin,
                     topMargin: topMargin
                 )
@@ -572,7 +675,6 @@ final class ManuscriptPrintView: NSView {
                 // a box with no usable saved position — its record failed
                 // validation on load — sits at the top right of the first
                 // page. Leaving it out dropped it from print and PDF.
-                let size = sidebar.displaySize
                 page = 0
                 contentRect = NSRect(
                     x: max(0, pageSize.width - size.width), y: 0,
@@ -582,12 +684,14 @@ final class ManuscriptPrintView: NSView {
             let content = NSMutableAttributedString()
             if let decoded = RichTextCodec.decode(sidebar.contentData) {
                 content.append(decoded)
-                content.addAttribute(.foregroundColor, value: NSColor.black,
-                                     range: NSRange(location: 0, length: content.length))
+                if canvasPaperSize == nil {
+                    content.addAttribute(.foregroundColor, value: NSColor.black,
+                                         range: NSRange(location: 0, length: content.length))
+                }
             }
             byPage[page, default: []].append(
                 PlacedSidebar(
-                    contentRect: contentRect, content: content, title: sidebar.displayTitle
+                    order: range.location, contentRect: contentRect, content: content, title: sidebar.displayTitle
                 )
             )
         }
@@ -738,7 +842,7 @@ final class ManuscriptPrintView: NSView {
         var drawables: [Int: [PlacedImage]] = [:]
         for (page, list) in placements {
             for placement in list {
-                if var rect = FloatingImagePlacement.exclusionRect(
+                if canvasPaperSize == nil, var rect = FloatingImagePlacement.exclusionRect(
                     contentRect: placement.footprintRect,
                     contentWidth: pageSize.width,
                     gutter: 8,
@@ -752,8 +856,10 @@ final class ManuscriptPrintView: NSView {
                     exclusions[page, default: []].append(NSBezierPath(rect: rect))
                 }
                 drawables[page, default: []].append(PlacedImage(
+                    order: placement.order,
                     contentRect: placement.contentRect,
                     image: placement.image,
+                    rotationDegrees: placement.rotationDegrees,
                     caption: placement.caption,
                     captionFont: placement.captionFont,
                     captionHeight: placement.captionHeight
@@ -763,7 +869,7 @@ final class ManuscriptPrintView: NSView {
         // Sidebars reserve the same kind of exclusion so body text wraps around them.
         for (page, list) in sidebars {
             for sidebar in list {
-                if let rect = FloatingImagePlacement.exclusionRect(
+                if canvasPaperSize == nil, let rect = FloatingImagePlacement.exclusionRect(
                     contentRect: sidebar.contentRect,
                     contentWidth: pageSize.width,
                     gutter: 8
@@ -785,6 +891,7 @@ final class ManuscriptPrintView: NSView {
             layoutManager.ensureLayout(for: container)
 
             var range = layoutManager.glyphRange(for: container)
+            var droppedExclusions = false
 
             // A page that swallows no glyphs at all stops the loop below, and
             // everything after it would simply never be printed. The usual cause
@@ -796,6 +903,7 @@ final class ManuscriptPrintView: NSView {
                laidOutGlyphs < layoutManager.numberOfGlyphs,
                !container.exclusionPaths.isEmpty {
                 container.exclusionPaths = []
+                droppedExclusions = true
                 layoutManager.ensureLayout(for: container)
                 range = layoutManager.glyphRange(for: container)
             }
@@ -804,6 +912,7 @@ final class ManuscriptPrintView: NSView {
                 chapterIndex: chapterIndex,
                 textContainer: container,
                 glyphRange: range,
+                droppedExclusions: droppedExclusions,
                 images: drawables[pageIndex] ?? [],
                 sidebars: sidebars[pageIndex] ?? []
             ))
@@ -833,7 +942,7 @@ final class ManuscriptPrintView: NSView {
     }
 
     override func rectForPage(_ page: Int) -> NSRect {
-        NSRect(x: 0, y: CGFloat(page - 1) * pageSize.height, width: pageSize.width, height: pageSize.height)
+        NSRect(x: 0, y: CGFloat(page - 1) * sheetSize.height, width: sheetSize.width, height: sheetSize.height)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -846,39 +955,41 @@ final class ManuscriptPrintView: NSView {
 
         for (bodyPage, page) in pages.enumerated() {
             let physicalPage = bodyPage + titlePageCount
-            let pageRect = NSRect(x: 0, y: CGFloat(physicalPage) * pageSize.height,
-                                  width: pageSize.width, height: pageSize.height)
+            let pageRect = rectForPage(physicalPage + 1)
             guard pageRect.intersects(dirtyRect) else { continue }
 
             let layoutManager = layouts[page.chapterIndex].layoutManager
-            let origin = pageRect.origin
+            let origin = canvasPaperSize == nil ? pageRect.origin
+                : NSPoint(x: pageRect.minX + leftMargin, y: pageRect.minY + topMargin)
 
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: pageRect).addClip()
             layoutManager.drawBackground(forGlyphRange: page.glyphRange, at: origin)
             layoutManager.drawGlyphs(forGlyphRange: page.glyphRange, at: origin)
-            for placed in page.images {
-                placed.image.draw(
-                    in: placed.contentRect.offsetBy(dx: origin.x, dy: origin.y),
-                    from: .zero,
-                    operation: .sourceOver,
-                    fraction: 1,
-                    respectFlipped: true,
-                    hints: nil
-                )
-                if let caption = placed.caption, let font = placed.captionFont {
-                    ImageCaption.draw(
-                        caption,
-                        in: ImageCaption.textRect(below: placed.contentRect, height: placed.captionHeight)
-                            .offsetBy(dx: origin.x, dy: origin.y),
-                        font: font
-                    )
-                }
-            }
-            for sidebar in page.sidebars {
-                drawSidebar(sidebar, at: origin)
+            if canvasPaperSize != nil {
+                let images = page.images.map { image in (image.order, { self.drawImage(image, at: origin) }) }
+                let boxes = page.sidebars.map { box in (box.order, { self.drawSidebar(box, at: origin) }) }
+                for (_, draw) in (images + boxes).sorted(by: { $0.0 < $1.0 }) { draw() }
+            } else {
+                for image in page.images { drawImage(image, at: origin) }
+                for sidebar in page.sidebars { drawSidebar(sidebar, at: origin) }
             }
             NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    private func drawImage(_ placed: PlacedImage, at origin: NSPoint) {
+        let imageRect = placed.contentRect.offsetBy(dx: origin.x, dy: origin.y)
+        ImageRotation.draw(placed.image, in: imageRect, degrees: placed.rotationDegrees)
+        if let caption = placed.caption, let font = placed.captionFont {
+            ImageCaption.draw(
+                caption,
+                in: ImageCaption.textRect(
+                    below: ImageRotation.bounds(of: imageRect, degrees: placed.rotationDegrees),
+                    height: placed.captionHeight
+                ),
+                font: font
+            )
         }
     }
 
@@ -899,6 +1010,11 @@ final class ManuscriptPrintView: NSView {
     /// placed rect. Mirrors `SidebarTextView.draw` so screen and paper match.
     private func drawSidebar(_ sidebar: PlacedSidebar, at origin: NSPoint) {
         let box = sidebar.contentRect.offsetBy(dx: origin.x, dy: origin.y)
+        if canvasPaperSize != nil {
+            let textRect = box.insetBy(dx: SidebarStyle.padding, dy: SidebarStyle.padding)
+            sidebar.content.draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading])
+            return
+        }
         let path = NSBezierPath(
             roundedRect: box.insetBy(dx: SidebarStyle.borderWidth / 2, dy: SidebarStyle.borderWidth / 2),
             xRadius: SidebarStyle.cornerRadius,
@@ -939,15 +1055,30 @@ final class ManuscriptPrintView: NSView {
 
         // The title page carries no running head or folio.
         guard !isTitlePage(page: page) else { return }
-        // Body pages are numbered from 1, ignoring the unnumbered title page.
-        let folioPage = page - titlePageCount
+        let bodyPage = page - titlePageCount
+        let folioPage = firstPageNumber + bodyPage - 1
 
         let savedFrame = frame
         frame = NSRect(origin: .zero, size: borderSize)
         defer { frame = savedFrame }
 
-        let left = info.leftMargin
-        let contentWidth = borderSize.width - info.leftMargin - info.rightMargin
+        // A picture book page is centred on whatever paper was chosen, so its
+        // margins are measured from the square sheet, not the paper's edge.
+        let sheetInset = canvasPaperSize.map {
+            NSSize(width: max(0, (borderSize.width - $0.width) / 2),
+                   height: max(0, (borderSize.height - $0.height) / 2))
+        } ?? .zero
+        let left = canvasPaperSize == nil ? info.leftMargin : sheetInset.width + leftMargin
+        let right = canvasPaperSize == nil ? info.rightMargin : sheetInset.width + leftMargin
+        // Distance from the paper's bottom edge to the middle of the folio band.
+        let folioFromBottom = canvasPaperSize == nil
+            ? info.bottomMargin / 2
+            : sheetInset.height + topMargin / 2
+        let contentWidth = borderSize.width - left - right
+        // Page borders draw in the print context, whose orientation can differ from the view.
+        let borderIsFlipped = NSGraphicsContext.current?.isFlipped == true
+        let headCenterY = borderIsFlipped ? info.topMargin / 2 : borderSize.height - info.topMargin / 2
+        let folioCenterY = borderIsFlipped ? borderSize.height - folioFromBottom : folioFromBottom
 
         let chapterTitle = chapterIndex(forPage: page).map { chapterTitles[$0] } ?? ""
         if let head = ManuscriptRunningHead.headText(
@@ -961,18 +1092,21 @@ final class ManuscriptPrintView: NSView {
             paragraph.lineBreakMode = .byTruncatingTail
             let rect = NSRect(
                 x: left,
-                y: info.topMargin / 2 - 6,
+                y: headCenterY - 6,
                 width: contentWidth,
                 height: 12
             )
             (head as NSString).draw(in: rect, withAttributes: marginAttributes(paragraph))
         }
 
+        guard pageNumberPosition != .hidden else { return }
         let folioParagraph = NSMutableParagraphStyle()
-        folioParagraph.alignment = .center
+        folioParagraph.alignment = ManuscriptRunningHead.folioAlignment(
+            position: pageNumberPosition, page: folioPage
+        )
         let folioRect = NSRect(
             x: left,
-            y: borderSize.height - info.bottomMargin / 2 - 6,
+            y: folioCenterY - 6,
             width: contentWidth,
             height: 12
         )

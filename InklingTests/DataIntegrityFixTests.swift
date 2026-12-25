@@ -229,17 +229,61 @@ struct DataIntegrityFixTests {
         #expect(reopened.string == text.string + "\u{fffc}")
     }
 
+    /// A private pasteboard holding plain text, as another app would leave it.
+    private static func pasteboard(holding text: String) -> NSPasteboard {
+        let pboard = NSPasteboard(name: NSPasteboard.Name("InklingTests-\(UUID().uuidString)"))
+        pboard.clearContents()
+        pboard.setString(text, forType: .string)
+        return pboard
+    }
+
     @Test func pastedWindowsLineEndingsAreNormalisedInTheEditor() throws {
         let stack = PageStackView()
         let page = try #require(stack.pageViews.first)
         page.insertText("before ", replacementRange: NSRange(location: 0, length: 0))
-        page.insertText("one\r\ntwo\r\nthree", replacementRange: NSRange(location: 7, length: 0))
 
-        let result = PasteStyling.normalizeLineEndings(in: page, range: NSRange(location: 7, length: 15))
+        #expect(page.readSelection(from: Self.pasteboard(holding: "one\r\ntwo\r\nthree"), type: .string))
 
         #expect(stack.storage.string == "before one\ntwo\nthree")
-        #expect(result == NSRange(location: 7, length: 13))
         #expect(page.selectedRange() == NSRange(location: 20, length: 0))
+    }
+
+    /// Notes, the Shelf and project notes use the continuous editor; it used
+    /// to keep the "\r" because only the chapter's paste command removed it.
+    @Test func textArrivingInTheNotesEditorIsNormalisedToo() throws {
+        let scrollView = ContinuousTextView.makeScrollView()
+        let notes = try #require(scrollView.documentView as? ContinuousTextView)
+        notes.isEditable = true
+        notes.insertText("Note: ", replacementRange: NSRange(location: 0, length: 0))
+
+        #expect(notes.readSelection(from: Self.pasteboard(holding: "a\r\nb\u{0}c"), type: .string))
+
+        #expect(notes.string == "Note: a\nbc")
+        #expect(notes.selectedRange() == NSRange(location: 10, length: 0))
+    }
+
+    @Test func textArrivingInASidebarBoxIsNormalised() {
+        let box = SidebarTextView.make(width: 200)
+        box.isEntered = true
+        box.insertText("Box ", replacementRange: NSRange(location: 0, length: 0))
+        #expect(box.readSelection(from: Self.pasteboard(holding: "x\r\ny"), type: .string))
+        #expect(box.string == "Box x\ny")
+    }
+
+    /// The selection stays on the same characters: after a drop the dropped
+    /// text is selected, and stripping inside it shortens the selection.
+    @Test func strippingKeepsTheSelectionOnItsCharacters() throws {
+        let scrollView = ContinuousTextView.makeScrollView()
+        let view = try #require(scrollView.documentView as? ContinuousTextView)
+        view.isEditable = true
+        view.insertText("a\r\nb[c\r\nd]e\r\n", replacementRange: NSRange(location: 0, length: 0))
+        // Select "c\r\nd".
+        view.setSelectedRange(NSRange(location: 5, length: 4))
+
+        PasteStyling.stripUnstorableCharacters(in: view)
+
+        #expect(view.string == "a\nb[c\nd]e\n")
+        #expect((view.string as NSString).substring(with: view.selectedRange()) == "c\nd")
     }
 
     // MARK: - 2. Undo

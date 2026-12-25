@@ -29,10 +29,13 @@ struct ChapterSidebar: View {
     )
     private var chapters: FetchedResults<Chapter>
 
+    private var isPictureBook: Bool { viewModel.project.kind == .pictureBook }
+    private var addLabel: String { isPictureBook ? "Insert Page Break" : "Add Chapter" }
+
     var body: some View {
         List(selection: $selection) {
-            ForEach(chapters, id: \.self) { chapter in
-                row(for: chapter)
+            ForEach(Array(chapters.enumerated()), id: \.element) { index, chapter in
+                row(for: chapter, index: index)
                     .tag(chapter)
                     .contextMenu {
                         Button("Delete", role: .destructive) {
@@ -66,7 +69,7 @@ struct ChapterSidebar: View {
         }
         .safeAreaInset(edge: .bottom) {
             let words = statistics.totalWords(for: Array(chapters))
-            let pages = statistics.totalPages(for: Array(chapters))
+            let pages = isPictureBook ? chapters.count : statistics.totalPages(for: Array(chapters))
             HStack(spacing: 6) {
                 Text("Total").fontWeight(.semibold)
                 Text("\(words) words")
@@ -79,7 +82,7 @@ struct ChapterSidebar: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(.bar)
-            .tooltip("Total pages across all chapters, matching the editor; each chapter starts a new page.")
+            .tooltip(isPictureBook ? "Total picture book pages." : "Total pages across all chapters.")
         }
         .onDeleteCommand {
             if let selected = selection { delete([selected]) }
@@ -96,9 +99,9 @@ struct ChapterSidebar: View {
                 Button {
                     commands.requestNewChapter()
                 } label: {
-                    Label("Add Chapter", systemImage: "plus")
+                    Label(addLabel, systemImage: "plus")
                 }
-                .help("Add Chapter (⇧⌘N)")
+                .help(addLabel + " (⇧⌘N)")
             }
             ToolbarItem {
                 Button {
@@ -121,6 +124,10 @@ struct ChapterSidebar: View {
         // route through `commands`, so each has a single behavior: one sheet
         // presentation, and one insert-and-select path shared with the button.
         .onChange(of: commands.newChapterRequests) {
+            if isPictureBook {
+                selection = viewModel.insertPage(after: selection)
+                return
+            }
             let chapter = viewModel.addChapter()
             selection = chapter
             // Start in the title: type to replace "Untitled Chapter", then
@@ -153,9 +160,9 @@ struct ChapterSidebar: View {
         .overlay {
             if chapters.isEmpty {
                 ContentUnavailableView(
-                    "No Chapters",
+                    isPictureBook ? "No Pages" : "No Chapters",
                     systemImage: "book.closed",
-                    description: Text("Click + to add your first chapter.")
+                    description: Text(isPictureBook ? "Click + to add your first page." : "Click + to add your first chapter.")
                 )
             }
         }
@@ -163,13 +170,22 @@ struct ChapterSidebar: View {
 
     /// A chapter row, expandable into its outline (headings) when it has any.
     @ViewBuilder
-    private func row(for chapter: Chapter) -> some View {
-        ChapterOutlineRow(
-            chapter: chapter,
-            statistics: statistics,
-            isExpanded: expansionBinding(for: chapter),
-            onJump: { jump(to: chapter, heading: $0) }
-        )
+    private func row(for chapter: Chapter, index: Int) -> some View {
+        if isPictureBook {
+            Label("Page \(index + 1)", systemImage: "doc")
+        } else {
+            ChapterOutlineRow(
+                chapter: chapter,
+                statistics: statistics,
+                isExpanded: expansionBinding(for: chapter),
+                onJump: { jump(to: chapter, heading: $0) }
+            )
+        }
+    }
+
+    private func pageTitle(for chapter: Chapter) -> String {
+        let index = chapters.firstIndex(of: chapter) ?? 0
+        return "Page \(index + 1)"
     }
 
     private func jump(to chapter: Chapter, heading: OutlineHeading) {
@@ -214,6 +230,11 @@ struct ChapterSidebar: View {
     }
 
     private var deletionTitle: String {
+        if isPictureBook, let page = pendingDeletion.first {
+            return pendingDeletion.count == 1
+                ? "Delete \(pageTitle(for: page))?"
+                : "Delete \(pendingDeletion.count) pages?"
+        }
         if pendingDeletion.count == 1 {
             let title = pendingDeletion[0].title.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled Chapter"
             return "Delete “\(title)”?"
@@ -224,7 +245,11 @@ struct ChapterSidebar: View {
     private var deletionMessage: String {
         let words = pendingDeletion.reduce(0) { $0 + statistics.wordCount(for: $1) }
         let single = pendingDeletion.count == 1
-        let what = single ? "This chapter has" : "These chapters have"
+        let what = if isPictureBook {
+            single ? "This page has" : "These pages have"
+        } else {
+            single ? "This chapter has" : "These chapters have"
+        }
         let contents = switch words {
         case 0: "images, sidebars or notes in \(single ? "it" : "them")"
         case 1: "1 word"
