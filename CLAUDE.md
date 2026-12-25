@@ -73,7 +73,13 @@ These decisions exist for specific reasons. Read the reason before "fixing" them
 
 - **Opening a chapter must not rewrite its text.** Anything that loads stored text calls `prepareFloatingImages(joiningImageOnlyLines: false)`. Joining an image-only line to the paragraph before it (`Models/ImageOnlyLine.swift`) is for images arriving in an edit or an import only, changes one newline, and never joins to a heading.
 
-- **Lightweight migration is on** (`configurePersistentStoreCoordinator`), so files written by older model versions still open. The model is versioned (`Inkling.xcdatamodeld`); the current version is **Inkling 6** (2 added `Project.author`, 3 `Project.subtitle`, 4 `Project.bodyFontFamily`, 5 the `ShelfEntry` entity, 6 `Project.projectNotesData`). Schema changes must stay additive/optional so Core Data can infer the mapping — otherwise add a new model version, don't edit the current one in place.
+- **Lightweight migration is on** (`configurePersistentStoreCoordinator`), so files written by older model versions still open. The model is versioned (`Inkling.xcdatamodeld`); the current version is **Inkling 7** (2 added `Project.author`, 3 `Project.subtitle`, 4 `Project.bodyFontFamily`, 5 the `ShelfEntry` entity, 6 `Project.projectNotesData`, 7 `Project.pageNumberPositionRawValue` and `Project.projectKindRawValue`). Schema changes must stay additive/optional so Core Data can infer the mapping — otherwise add a new model version, don't edit the current one in place.
+
+- **Picture-book projects** (`ProjectKind.pictureBook`, layout `PagedEditorLayout.pictureBook`, 612×612): each chapter is one page, shown in the sidebar as "Page N". Text lives only in canvas text boxes (`SidebarTextView`, `isCanvasTextBox`); the page's own storage holds nothing but U+FFFC anchors, so typing or pasting text on the bare canvas starts a new box rather than writing into the page. Stacking order is anchor order in storage (Arrange swaps anchors). Image rotation is stored in the image sidecar (`rotationDegrees`, `.inklingImageRotation`). Canvas images are drawn by `CanvasOverlayView` subviews, not by the page.
+
+- **Page selection draws in an overlay subview, never in `PageTextView.draw`.** AppKit backs a text view's text area with its own content sublayer that sits above whatever the view draws, so handles drawn by the page showed only where they overhung the margin. The overlay (`canvasSelectionLayer`) is every page's topmost subview, and sidebar boxes are inserted below it. Likewise `PageTextView.hitTest` claims the whole sheet: `NSTextView` claims only its text container, so presses in the margins (resize handles of a full-page image) fell through to the canvas, which deselected.
+
+- **The window uses `.fullSizeContentView` on macOS 26 only** (`InklingDocument.needsFullSizeContentForScrollPockets`). On 26 it stops the scroll-pocket blur smearing the title; on 27 the title is sharp without it, and with it the window crashed in `registerScrollViewSeparatorTrackingAdapter`.
 
 - **Entity is named `Chapter`, not `Section`** — `Section` collides with `SwiftUI.Section`.
 
@@ -82,7 +88,7 @@ These decisions exist for specific reasons. Read the reason before "fixing" them
 ## Data model
 
 Three Core Data entities (`Inkling.xcdatamodeld`):
-- **`Project`** — `id`, `title`, `subtitle`, `author`, `createdAt`, `bodyFontFamily`, `projectNotesData`, and cascade-delete to-many `chapters` and `shelfEntries`.
+- **`Project`** — `id`, `title`, `subtitle`, `author`, `createdAt`, `bodyFontFamily`, `projectNotesData`, `pageNumberPositionRawValue`, `projectKindRawValue`, and cascade-delete to-many `chapters` and `shelfEntries`.
 - **`Chapter`** — `id`, `title`, `sortIndex` (ordering), `createdAt`, `bodyData`, `notesData`.
 - **`ShelfEntry`** — `id`, `sortIndex`, `createdAt`, `bodyData` (one scrap on the project-wide Shelf).
 

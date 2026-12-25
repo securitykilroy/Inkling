@@ -58,17 +58,15 @@ from reading the code and should be reproduced before it is fixed.
 - **A selected image's index follows edits before it** (was in item 14,
   23 Dec), and **image undo finds its image by identity** rather than by a
   remembered character index.
+- **Line endings are normalised however text arrives** (was item 4, 23 Dec):
+  paste, drop and Services, in the chapter, sidebar boxes, notes, Shelf and
+  project notes (`PasteStyling.stripUnstorableCharacters`).
 - **Find & Replace in Project refreshes its results** for edited chapters
   after a pause in typing (`ProjectSearch.merging`).
 
 ## Created by the fixes
 
-### 4. Line endings are normalised on paste only
-`PasteStyling.normalizeLineEndings` runs in the two paste commands of the page
-and sidebar editors. Drag-and-drop, Services and the notes/shelf editors don't
-go through it. Nothing saved is at risk (`RichTextCodec.storable` covers every
-save); the cost is that on-screen offsets differ from saved ones until the
-chapter is reloaded, so a project-wide Find jump can land a character off.
+Nothing open.
 
 ## From the review
 
